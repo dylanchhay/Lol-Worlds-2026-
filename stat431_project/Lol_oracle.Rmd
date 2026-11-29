@@ -1,0 +1,719 @@
+Importing the data
+ Data will be updated everyday so we could scrape until worlds comes (but we are holding that data to test anyways)
+
+
+```{r}
+library(tidyverse)
+
+raw <- readr::read_csv("~/Downloads/2026_LoL_esports_match_data_from_OraclesElixir.csv", show_col_types = FALSE)
+
+# See which kinds of rows the file contains
+raw |> count(position, sort = TRUE)
+
+# Keep team summary rows
+teams <- raw |> filter(position == "team")
+
+# Inspect one game: expect one Blue row, one Red row,
+# and exactly one result of 1 (the winner).
+example_id <- first(teams$gameid)
+
+teams |>
+  filter(gameid == example_id) |>
+  select(gameid, date, league, side, teamname, result)
+
+# Check side labels and result values across the file
+teams |> count(side, result)
+```
+
+Data looks good since all the the positions have the same number of rows and teams are easily extracted.
+There is a clear binary outcome for who wins.
+Same number of wins (red-blue to blue-red) (dataset looks full/without errors)
+
+```{r}
+teams <- teams |>
+  mutate(played_at = as.POSIXct(date, tz = "UTC"))
+
+worlds <- teams |> filter(league == "WLDs")
+stopifnot(nrow(worlds) > 0, !anyNA(teams$played_at))
+
+# Earliest Worlds game recorded in this CSV
+worlds_start <- min(worlds$played_at)
+worlds_start
+
+pre_worlds <- teams |>
+  filter(league != "WLDs", played_at < worlds_start)
+
+tibble(
+  dataset = c("All", "Pre-Worlds", "Worlds"),
+  games = c(
+    n_distinct(teams$gameid),
+    n_distinct(pre_worlds$gameid),
+    n_distinct(worlds$gameid)
+  )
+)
+
+# Check how many team rows each pre-Worlds game has
+pre_worlds |>
+  count(gameid, name = "team_rows") |>
+  count(team_rows, name = "games")
+```
+Weird that (pre-world + worlds) != all games
+Good that there are only 2 teams for every game
+
+[1] "2026-09-17 09:11:42 UTC" (Double check this date- seems really early for worlds)
+
+```{r}
+# Find the games that landed in neither group
+excluded <- teams |>
+  anti_join(bind_rows(pre_worlds, worlds) |> distinct(gameid),
+            by = "gameid")
+
+excluded |> distinct(gameid, league) |> count(league, sort = TRUE)
+
+# Inspect the earliest games labeled Worlds
+worlds |>
+  filter(side == "Blue") |>
+  arrange(played_at) |>
+  select(gameid, played_at, patch, teamname, url) |>
+  slice_head(n = 50)
+```
+```{r}
+worlds_start <- as.POSIXct("2026-10-15 18:16:33", tz = "UTC")
+
+teams_split <- teams |>
+  mutate(
+    dataset = case_when(
+      league == "WLDs" & played_at >= worlds_start ~ "Worlds",
+      league == "WLDs" & played_at <  worlds_start ~ "Early WLDs — review",
+      !is.na(league) & league != "WLDs" &
+        played_at < worlds_start                   ~ "Pre-Worlds",
+      TRUE                                         ~ "Other"
+    )
+  )
+
+# These categories should account for all 9,861 unique games.
+split_counts <- teams_split |>
+  distinct(gameid, dataset) |>
+  count(dataset, name = "games")
+
+split_counts
+stopifnot(sum(split_counts$games) == n_distinct(teams$gameid))
+
+pre_worlds <- teams_split |> filter(dataset == "Pre-Worlds")
+worlds     <- teams_split |> filter(dataset == "Worlds")
+```
+
+Checking the 12 early WLDS (Worlds tag)
+
+```{r}
+early_review <- teams_split |>
+  filter(dataset == "Early WLDs — review") |>
+  group_by(gameid) |>
+  summarise(
+    date = first(played_at),
+    patch = first(patch),
+    matchup = str_c(sort(unique(teamname)), collapse = " vs "),
+    winner = str_c(unique(teamname[result %in% 1]), collapse = ", "),
+    source = first(url[!is.na(url) & url != ""], default = NA_character_),
+    .groups = "drop"
+  ) |>
+  arrange(date)
+
+print(early_review, n = Inf)
+```
+
+Seems the above was the LPL regional qualifiers for Worlds (IG and TES made it out) - fixing
+
+```{r}
+lpl_qualifier_series <- c("13506-13506", "13507-13507", "13508-13508")
+
+teams_split <- teams_split |>
+  mutate(
+    lpl_qualifier = league %in% "WLDs" &
+      played_at < worlds_start &
+      str_remove(gameid, "_game_[0-9]+$") %in% lpl_qualifier_series,
+
+    league_clean = if_else(lpl_qualifier, "LPL", league),
+    event_note = if_else(lpl_qualifier, "LPL regional qualifier", NA_character_),
+    dataset = if_else(lpl_qualifier, "Pre-Worlds", dataset)
+  )
+
+# Refresh the two objects you'll use for modeling
+pre_worlds <- teams_split |> filter(dataset == "Pre-Worlds")
+worlds     <- teams_split |> filter(dataset == "Worlds")
+
+# Confirm exactly 12 unique games were reclassified
+teams_split |>
+  filter(lpl_qualifier) |>
+  summarise(games = n_distinct(gameid))
+
+# Recount the split
+teams_split |>
+  distinct(gameid, dataset) |>
+  count(dataset, name = "games")
+```
+
+Checking the other category 
+
+```{r}
+other_games <- teams_split |>
+  filter(dataset == "Other") |>
+  distinct(gameid, league, played_at, patch) |>
+  mutate(
+    timing = case_when(
+      is.na(played_at)         ~ "Missing date",
+      played_at < worlds_start ~ "Before Worlds cutoff",
+      TRUE                     ~ "At or after Worlds cutoff"
+    )
+  )
+
+other_games |>
+  group_by(league, timing) |>
+  summarise(
+    games = n_distinct(gameid),
+    first_game = min(played_at),
+    last_game = max(played_at),
+    .groups = "drop"
+  ) |>
+  arrange(desc(games)) |>
+  print(n = Inf)
+```
+The 96 games from the LAS (Latinoamérica Sur)is cause the scheduling was messed up ()
+EMEA Masters (EM)
+Demacia Cup Global Invitational (DCGI) 
+
+For now lets leave them out 
+
+
+Sorting games by region (will make notes of minor regions / other internationals)
+
+```{r}
+# Count games by competition before deciding what to keep
+pre_worlds |>
+  distinct(gameid, league_clean) |>
+  count(league_clean, sort = TRUE) |>
+  print(n = Inf)
+```
+
+Sort the games into regions (we drop a lot of data but will go back to double check everything)
+
+```{r}
+domestic_leagues <- c("LPL", "LCK", "LEC", "CBLOL", "LCP", "LCS")
+
+pre_worlds_classified <- pre_worlds |>
+  mutate(
+    competition_group = case_when(
+      league_clean %in% domestic_leagues ~ "Top-level domestic",
+      league_clean %in% c("FST", "MSI")   ~ "Riot international",
+      league_clean == "EWC"              ~ "Optional international",
+      league_clean %in% c("WSCI", "WLRQ") ~ "Check separately",
+      TRUE                               ~ "Outside baseline scope"
+    )
+  )
+
+# Count games, not the two team rows per game
+pre_worlds_classified |>
+  distinct(gameid, competition_group) |>
+  count(competition_group, name = "games", sort = TRUE)
+
+training_teams <- pre_worlds_classified |>
+  filter(competition_group %in% c("Top-level domestic", "Riot international"))
+
+n_distinct(training_teams$gameid)  # Expected: 2552 before validation
+```
+Pivot the table so it outputs (one blue team, one red team, winner)
+
+```{r}
+training_games <- training_teams |>
+  transmute(
+    gameid, played_at, league_clean,
+    side = str_to_lower(side),
+    team = str_trim(teamname),
+    win = result
+  ) |>
+  pivot_wider(
+    id_cols = c(gameid, played_at, league_clean),
+    names_from = side,
+    values_from = c(team, win),
+    names_glue = "{side}_{.value}"
+  ) |>
+  select(gameid, played_at, league_clean, blue_team, red_team, blue_win)
+
+stopifnot(nrow(training_games) == n_distinct(training_teams$gameid))
+
+nrow(training_games)  # Expected: 2552
+training_games |> slice_head(n = 5)
+```
+Check to see that no teams represent more than one league
+
+```{r}
+team_home <- training_teams |>
+  filter(league_clean %in% domestic_leagues) |>
+  transmute(
+    team = str_trim(teamname),
+    home_league = league_clean
+  ) |>
+  distinct()
+
+conflicts <- team_home |>
+  add_count(team, name = "n_home_leagues") |>
+  filter(n_home_leagues > 1)
+
+conflicts
+stopifnot(nrow(conflicts) == 0L)
+```
+
+Check that each red and blue team match (within region)
+
+```{r}
+training_games_leagues <- training_games |>
+  left_join(
+    team_home |> rename(blue_team = team, blue_home = home_league),
+    by = "blue_team"
+  ) |>
+  left_join(
+    team_home |> rename(red_team = team, red_home = home_league),
+    by = "red_team"
+  )
+
+# Inspect any teams the lookup couldn't match
+unmatched <- training_games_leagues |>
+  filter(is.na(blue_home) | is.na(red_home)) |>
+  select(league_clean, blue_team, blue_home, red_team, red_home) |>
+  distinct()
+
+unmatched
+```
+
+Compare head to heads based on internationals (There are more internationals that I need to account for like Demacia Cup)
+
+```{r}
+# Count cross-league games, regardless of who was on Blue or Red
+cross_league_counts <- training_games_leagues |>
+  filter(blue_home != red_home) |>
+  mutate(
+    league_1 = pmin(blue_home, red_home),
+    league_2 = pmax(blue_home, red_home)
+  ) |>
+  count(league_1, league_2, name = "games", sort = TRUE)
+
+# Show all 15 possible pairs, including pairs that never played
+pairs <- combn(sort(domestic_leagues), 2)
+
+league_matchups <- tibble(
+  league_1 = pairs[1, ],
+  league_2 = pairs[2, ]
+) |>
+  left_join(cross_league_counts, by = c("league_1", "league_2")) |>
+  mutate(games = replace_na(games, 0L)) |>
+  arrange(desc(games))
+
+print(league_matchups, n = Inf)
+```
+
+Double check international matchups to see if there were any civil wars (same region matchups)
+There was one in the knockout stage (BLG VS JDG)
+
+```{r}
+training_games_leagues |>
+  filter(league_clean %in% c("FST", "MSI")) |>
+  count(league_clean, cross_league = blue_home != red_home)
+```
+Give each team a numeric ID for JAGS.
+
+```{r}
+team_index <- team_home |>
+  arrange(team) |>
+  mutate(team_id = row_number())
+
+jags_data <- list(
+  N = nrow(training_games_leagues),
+  N_teams = nrow(team_index),
+  y = training_games_leagues$blue_win,
+  blue = match(training_games_leagues$blue_team, team_index$team),
+  red = match(training_games_leagues$red_team, team_index$team)
+)
+
+stopifnot(!anyNA(jags_data$blue), !anyNA(jags_data$red))
+str(jags_data)
+```
+
+```{r}
+library(rjags)
+
+baseline_model <- "
+model {
+  for (g in 1:N) {
+    y[g] ~ dbern(p[g])
+    logit(p[g]) <- alpha + strength[blue[g]] - strength[red[g]]
+  }
+
+  alpha ~ dnorm(0, 1)
+
+  for (t in 1:N_teams) {
+    strength[t] ~ dnorm(0, 1)
+  }
+}
+"
+
+fit_baseline <- jags.model(
+  textConnection(baseline_model),
+  data = jags_data,
+  n.chains = 3,
+  n.adapt = 1000
+)
+
+update(fit_baseline, n.iter = 1000)  # Burn-in
+
+baseline_draws <- coda.samples(
+  fit_baseline,
+  variable.names = c("alpha", "strength"),
+  n.iter = 2000
+)
+```
+
+```{r}
+coda::traceplot(baseline_draws[, "alpha"])
+
+coda::gelman.diag(
+  baseline_draws,
+  autoburnin = FALSE,
+  multivariate = FALSE
+)$psrf["alpha", ]
+```
+```{r}
+blue_equal_strength <- plogis(as.matrix(baseline_draws)[, "alpha"])
+
+quantile(blue_equal_strength, c(0.025, 0.50, 0.975))
+```
+
+```{r}
+diagnostics <- coda::gelman.diag(
+  baseline_draws,
+  autoburnin = FALSE,
+  multivariate = FALSE
+)$psrf
+
+# Show the five parameters with the highest point estimates
+head(diagnostics[order(diagnostics[, "Point est."], decreasing = TRUE), ], 5)
+```
+
+```{r}
+# Find out which team this parameter belongs to
+team_index |> filter(team_id == 34)
+
+# Check the three chains for that team's strength
+coda::traceplot(baseline_draws[, "strength[34]"])
+
+# Check how much information the correlated draws contain
+ess <- coda::effectiveSize(baseline_draws)
+ess["strength[34]"]
+head(sort(ess), 5)
+```
+
+```{r}
+# Put the strength columns in the same order as team_index
+strength_cols <- paste0("strength[", team_index$team_id, "]")
+strength_draws <- as.matrix(baseline_draws)[, strength_cols, drop = FALSE]
+
+# Rank 1 = strongest; rows are draws, columns are teams
+rank_draws <- t(apply(strength_draws, 1, function(s) rank(-s)))
+
+baseline_rankings <- team_index |>
+  mutate(
+    mean_strength = colMeans(strength_draws),
+    median_rank = apply(rank_draws, 2, median),
+    rank_low = apply(rank_draws, 2, quantile, probs = 0.025, type = 1),
+    rank_high = apply(rank_draws, 2, quantile, probs = 0.975, type = 1)
+  ) |>
+  arrange(desc(mean_strength)) |>
+  select(team, home_league, mean_strength, median_rank, rank_low, rank_high)
+
+baseline_rankings |> slice_head(n = 10)
+```
+
+```{r}
+baseline_rankings |> slice_head(n = 10) |> print(width = Inf)
+```
+
+```{r}
+league_levels <- sort(unique(team_index$home_league))
+
+jags_hier_data <- c(jags_data, list(
+  N_leagues = length(league_levels),
+  league_of_team = match(team_index$home_league, league_levels)
+))
+
+hier_model <- "
+model {
+  for (g in 1:N) {
+    y[g] ~ dbern(p[g])
+    logit(p[g]) <- alpha + strength[blue[g]] - strength[red[g]]
+  }
+
+  alpha ~ dnorm(0, 1)
+
+  for (l in 1:N_leagues) {
+    league_mean[l] ~ dnorm(0, tau_league)
+  }
+
+  for (t in 1:N_teams) {
+    strength[t] ~ dnorm(league_mean[league_of_team[t]], tau_team)
+  }
+
+  sigma_league ~ dnorm(0, 1) T(0,)
+  sigma_team   ~ dnorm(0, 1) T(0,)
+  tau_league <- pow(sigma_league, -2)
+  tau_team   <- pow(sigma_team, -2)
+}
+"
+
+fit_hier <- jags.model(
+  textConnection(hier_model), data = jags_hier_data,
+  n.chains = 3, n.adapt = 1000
+)
+
+update(fit_hier, n.iter = 1000)
+
+hier_draws <- coda.samples(
+  fit_hier,
+  variable.names = c("alpha", "strength", "league_mean",
+                     "sigma_team", "sigma_league"),
+  n.iter = 4000
+)
+```
+
+```{r}
+hier_diag <- coda::gelman.diag(
+  hier_draws,
+  autoburnin = FALSE,
+  multivariate = FALSE
+)$psrf
+
+hier_ess <- coda::effectiveSize(hier_draws)
+
+# Keep the league means, both standard deviations, and the Blue-side effect
+key <- grep("^(alpha$|league_mean\\[|sigma_league$|sigma_team$)",
+            rownames(hier_diag), value = TRUE)
+
+cbind(hier_diag[key, , drop = FALSE], ESS = hier_ess[key])
+
+coda::traceplot(hier_draws[, c("sigma_league", "sigma_team")])
+```
+
+```{r}
+league_cols <- paste0("league_mean[", seq_along(league_levels), "]")
+
+relative_league_draws <- coda::mcmc.list(
+  lapply(hier_draws, function(chain) {
+    x <- as.matrix(chain)[, league_cols, drop = FALSE]
+    x <- sweep(x, 1, rowMeans(x), FUN = "-")
+    colnames(x) <- league_levels
+    coda::mcmc(x)
+  })
+)
+
+relative_diag <- coda::gelman.diag(
+  relative_league_draws,
+  autoburnin = FALSE,
+  multivariate = FALSE
+)$psrf
+
+cbind(relative_diag, ESS = coda::effectiveSize(relative_league_draws))
+```
+```{r}
+league_diff <- coda::mcmc.list(
+  lapply(relative_league_draws, function(chain) {
+    x <- as.matrix(chain)
+    coda::mcmc(cbind(
+      LCK_minus_LPL = x[, "LCK"] - x[, "LPL"],
+      CBLOL_minus_LCS = x[, "CBLOL"] - x[, "LCS"]
+    ))
+  })
+)
+
+coda::gelman.diag(league_diff, autoburnin = FALSE, multivariate = FALSE)$psrf
+coda::effectiveSize(league_diff)
+
+# Posterior probability that the first league is stronger
+colMeans(as.matrix(league_diff) > 0)
+```
+```{r}
+hier_draws <- rjags::coda.samples(
+  fit_hier,
+  variable.names = c("alpha", "strength", "league_mean",
+                     "sigma_team", "sigma_league"),
+  n.iter = 12000  # New draws per chain, continuing from the current fit
+)
+```
+
+```{r}
+league_cols <- paste0("league_mean[", seq_along(league_levels), "]")
+
+league_diff <- coda::mcmc.list(lapply(hier_draws, function(chain) {
+  x <- as.matrix(chain)[, league_cols, drop = FALSE]
+  colnames(x) <- league_levels
+
+  coda::mcmc(cbind(
+    LCK_minus_LPL   = x[, "LCK"] - x[, "LPL"],
+    CBLOL_minus_LCS = x[, "CBLOL"] - x[, "LCS"]
+  ))
+}))
+
+diag <- coda::gelman.diag(
+  league_diff, autoburnin = FALSE, multivariate = FALSE
+)$psrf
+
+d <- as.matrix(league_diff)
+intervals <- t(apply(d, 2, quantile, probs = c(0.025, 0.50, 0.975)))
+
+round(cbind(
+  diag,
+  ESS = coda::effectiveSize(league_diff),
+  intervals,
+  prob_first_stronger = colMeans(d > 0)
+), 3)
+```
+
+```{r}
+# Extract the six league means from the longer run
+league_cols <- paste0("league_mean[", seq_along(league_levels), "]")
+mu <- as.matrix(hier_draws)[, league_cols, drop = FALSE]
+colnames(mu) <- league_levels
+
+# Within each draw, subtract the average of the six league means
+mu_relative <- sweep(mu, 1, rowMeans(mu), FUN = "-")
+
+# Find the strongest league in each draw
+top_league <- max.col(mu_relative, ties.method = "first")
+
+league_summary <- tibble(
+  league = league_levels,
+  median_strength = apply(mu_relative, 2, median),
+  low_95 = apply(mu_relative, 2, quantile, probs = 0.025),
+  high_95 = apply(mu_relative, 2, quantile, probs = 0.975),
+  prob_strongest = tabulate(top_league, nbins = length(league_levels)) /
+    nrow(mu_relative)
+) |>
+  arrange(desc(median_strength))
+
+league_summary |> print(width = Inf)
+```
+
+```{r}
+worlds_unmatched <- worlds |>
+  transmute(team = str_trim(teamname)) |>
+  distinct() |>
+  anti_join(team_index, by = "team")
+
+worlds_unmatched
+```
+
+```{r}
+worlds_games <- worlds |>
+  transmute(
+    gameid, played_at,
+    side = str_to_lower(side),
+    team = str_trim(teamname),
+    win = result
+  ) |>
+  pivot_wider(
+    id_cols = c(gameid, played_at),
+    names_from = side,
+    values_from = c(team, win),
+    names_glue = "{side}_{.value}"
+  ) |>
+  arrange(played_at)
+
+stopifnot(
+  nrow(worlds_games) == n_distinct(worlds$gameid),
+  !anyNA(worlds_games),
+  all(worlds_games$blue_win %in% c(0, 1)),
+  all(worlds_games$red_win == 1 - worlds_games$blue_win)
+)
+```
+
+```{r}
+post <- as.matrix(hier_draws)
+
+blue_id <- match(worlds_games$blue_team, team_index$team)
+red_id  <- match(worlds_games$red_team, team_index$team)
+stopifnot(!anyNA(blue_id), !anyNA(red_id))
+
+strength_col <- function(id) paste0("strength[", id, "]")
+
+strength_gap <- post[, strength_col(blue_id), drop = FALSE] -
+                post[, strength_col(red_id), drop = FALSE]
+
+# One row per posterior draw, one column per Worlds game
+worlds_p_draws <- plogis(sweep(strength_gap, 1, post[, "alpha"], FUN = "+"))
+
+worlds_predictions <- worlds_games |>
+  mutate(
+    p_blue_win = colMeans(worlds_p_draws),
+    predicted_winner = if_else(p_blue_win >= 0.5, blue_team, red_team),
+    actual_winner = if_else(blue_win == 1, blue_team, red_team)
+  )
+
+worlds_predictions |>
+  select(blue_team, red_team, p_blue_win, predicted_winner, actual_winner) |>
+  slice_head(n = 5)
+```
+
+```{r}
+set.seed(431)
+
+# One simulated outcome per posterior draw and game: 1 = Blue wins
+sim_blue <- matrix(
+  rbinom(length(worlds_p_draws), size = 1, prob = as.vector(worlds_p_draws)),
+  nrow = nrow(worlds_p_draws)
+)
+
+worlds_teams <- sort(unique(c(worlds_games$blue_team, worlds_games$red_team)))
+
+worlds_team_summary <- map_dfr(worlds_teams, function(team) {
+  blue <- worlds_games$blue_team == team
+  red  <- worlds_games$red_team == team
+
+  simulated_wins <- rowSums(sim_blue[, blue, drop = FALSE]) +
+                    rowSums(1 - sim_blue[, red, drop = FALSE])
+
+  actual <- sum(worlds_games$blue_win[blue]) +
+            sum(1 - worlds_games$blue_win[red])
+  expected <- sum(worlds_predictions$p_blue_win[blue]) +
+              sum(1 - worlds_predictions$p_blue_win[red])
+
+  tibble(
+    team = team,
+    games = sum(blue | red),
+    actual_wins = actual,
+    expected_wins = expected,
+    wins_above_expected = actual - expected,
+    low_95 = quantile(simulated_wins, 0.025, type = 1),
+    high_95 = quantile(simulated_wins, 0.975, type = 1)
+  )
+}) |>
+  arrange(desc(wins_above_expected))
+
+worlds_team_summary |> print(n = Inf, width = Inf)
+```
+
+```{r}
+base_post <- as.matrix(baseline_draws)
+
+base_gap <- base_post[, strength_col(blue_id), drop = FALSE] -
+            base_post[, strength_col(red_id), drop = FALSE]
+
+base_p <- colMeans(plogis(sweep(base_gap, 1, base_post[, "alpha"], "+")))
+
+y_worlds <- worlds_games$blue_win
+
+tibble(
+  model = c("Baseline", "League hierarchy"),
+  brier_score = c(
+    mean((base_p - y_worlds)^2),
+    mean((worlds_predictions$p_blue_win - y_worlds)^2)
+  )
+)
+```
+
