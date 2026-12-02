@@ -1,0 +1,164 @@
+---
+title: "Improved product-strength model"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+Sys.setenv(VECLIB_MAXIMUM_THREADS = 1)
+library(rjags)
+source("improve_functions.R")
+load.module("glm", quiet = TRUE)
+```
+
+## Model and rule
+
+The base model is $\text{logit}(p_g) = \alpha + \log A_{\text{blue}} - \log A_{\text{red}}$ with $A = L \times T$. Candidate changes:
+
+- **Margin:** a second outcome uses the same strengths, $m_g \sim N(a + b\,(\log A_{\text{blue}} - \log A_{\text{red}}), \sigma_m^2)$, where $m_g$ is the standardized gold difference at 15 minutes or the final gold difference per minute. A third version uses only the final gold difference. League strength cancels in regional games in all of them. Margins are used only for past games, never for the game being predicted. Games missing gold at 15 contribute only their result.
+- **EWC:** add pre-Worlds EWC games between six-league teams.
+- **Series:** add $u_{\text{series}} \sim N(0, \sigma_u^2)$, shared by games of one series.
+
+Each week from June 1 until Worlds is forecast from earlier games only. A change is kept only if it lowers BCE on the main forecast games **and** does not raise BCE on the cross-league games (which include EWC). Changes are tried in the order above. Fits use a Laplace approximation, checked with JAGS at the end. Worlds is not used to choose anything in this file, although earlier model variants were already scored on it.
+
+## Pre-Worlds validation
+
+```{r validate}
+single <- tribble(~name, ~like, ~m, ~series, ~ewc,
+  "0 Product", "win", NA, FALSE, FALSE,
+  "1a + gold at 15", "joint", "blue_g15", FALSE, FALSE,
+  "1b + gold/min", "joint", "gpm", FALSE, FALSE,
+  "1c gold/min only", "margin", "gpm", FALSE, FALSE)
+V <- validate(single)
+sv <- summarise_val(V)
+
+keep <- function(new, old) with(summarise_val(V),
+  main_bce[name == new] < main_bce[name == old] && cross_bce[name == new] <= cross_bce[name == old])
+cand <- sv |> filter(name != "0 Product") |> arrange(main_bce) |> pull(name)
+cand <- cand[map_lgl(cand, keep, old = "0 Product")]
+cur <- if (length(cand)) cand[1] else "0 Product"
+sel <- filter(single, name == cur)
+
+step <- function(sel, label, ...) {
+  new <- mutate(sel, name = label, ...)
+  V <<- bind_rows(V, validate(new))
+  ok <- keep(label, sel$name)
+  decisions <<- bind_rows(decisions, tibble(change = label, compared_with = sel$name, kept = ok))
+  if (ok) new else sel
+}
+decisions <- tibble(change = cur, compared_with = "0 Product", kept = cur != "0 Product")
+sel <- step(sel, "2 + EWC", ewc = TRUE)
+sel <- step(sel, "3 + series", series = TRUE)
+
+knitr::kable(summarise_val(V), digits = 4)
+knitr::kable(decisions)
+sel
+```
+
+Change relative to the product model (negative is better; 95% bootstrap interval, resampling series):
+
+```{r paired}
+base <- filter(V, name == "0 Product")
+map_dfr(setdiff(unique(V$name), "0 Product"), function(n) {
+  w <- filter(V, name == n); stopifnot(all(w$gameid == base$gameid)); i <- !base$ewc; c <- base$cross
+  x <- paired_boot(w$loss[i], base$loss[i], base$series[i])
+  z <- paired_boot(w$loss[c], base$loss[c], base$series[c])
+  tibble(model = n, main = x[1], main_lo = x[2], main_hi = x[3],
+         cross = z[1], cross_lo = z[2], cross_hi = z[3])
+}) |> knitr::kable(digits = 4)
+```
+
+## Fitted parameters
+
+```{r final-fit}
+src <- if (sel$ewc) pre else core
+m_name <- if (is.na(sel$m)) NULL else sel$m
+f_sel <- fit(src, sel$like, m_name, sel$series)
+tibble(sigma_L = f_sel$sL, sigma_T = f_sel$sT, sigma_u = f_sel$su, b = f_sel$b, sigma_m = f_sel$sm,
+       blue_equal = plogis(f_sel$th[1]), games = nrow(src), cross_league = sum(src$cross)) |>
+  knitr::kable(digits = 3)
+```
+
+## Worlds (scored once, for the selected model)
+
+```{r worlds}
+y <- worlds$blue_win
+P <- list("Product" = predict_model(core, worlds),
+          "Selected" = predict_model(src, worlds, sel$like, m_name, sel$series),
+          "Training Blue win rate" = rep(mean(core$blue_win), nrow(worlds)))
+map_dfr(P, function(p) tibble(bce = mean(bce(p, y)), brier = mean((p - y)^2),
+  correct = sum((p >= .5) == y), expected_correct = sum(pmax(p, 1 - p))), .id = "model") |>
+  knitr::kable(digits = 4)
+round(paired_boot(bce(P$Selected, y), bce(P$Product, y), worlds$series), 4)
+
+map_dfr(P[1:2], function(p) tibble(fav = pmax(p, 1 - p), won = (p >= .5) == y) |>
+  mutate(bin = cut(fav, c(.5, .6, .7, .8, 1), include.lowest = TRUE)) |> group_by(bin) |>
+  summarise(games = n(), predicted = mean(fav), actual = mean(won)), .id = "model") |>
+  knitr::kable(digits = 3)
+```
+
+## JAGS check of the selected model
+
+```{r jags}
+if (sel$like == "margin") cat("Margin-only model selected: no JAGS check coded.") else {
+use_m <- sel$like == "joint"
+txt <- paste0("model {
+  for (g in 1:N) { y[g] ~ dbern(p[g])
+    logit(p[g]) <- alpha + del[g]
+    del[g] <- log_A[blue[g]] - log_A[red[g]]", if (sel$series) " + sgn[g] * u[si[g]]", " }",
+  if (sel$series) "\n  for (s in 1:nS) { u[s] ~ dnorm(0, pow(sigma_u, -2)) }
+  sigma_u ~ dnorm(0, 1) T(0,)",
+  if (use_m) "\n  for (i in 1:M) { mm[i] ~ dnorm(a + b * del[ok[i]], pow(sigma_m, -2)) }
+  a ~ dnorm(0, 1)
+  lb ~ dunif(-3.912, 1.609)
+  b <- exp(lb)
+  lsm ~ dunif(-3.912, 1.609)
+  sigma_m <- exp(lsm)", "
+  for (t in 1:nT) { log_A[t] <- log_L[league[t]] + log_T[t]
+    log_T[t] ~ dnorm(0, pow(sigma_T, -2)) }
+  for (l in 1:6) { log_L[l] ~ dnorm(0, pow(sigma_L, -2)) }
+  alpha ~ dnorm(0, 1)
+  sigma_L ~ dnorm(0, 1) T(0,)
+  sigma_T ~ dnorm(0, 1) T(0,)
+}")
+dat <- list(N = nrow(src), y = src$blue_win, blue = src$blue, red = src$red, nT = nT, league = home_id)
+if (use_m) { x <- src[[m_name]]; dat$ok <- which(!is.na(x)); dat$M <- length(dat$ok)
+  dat$mm <- ((x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE))[dat$ok] }
+if (sel$series) { dat$si <- match(src$series, unique(src$series)); dat$nS <- max(dat$si); dat$sgn <- src$sgn }
+
+chains <- pmap_cores(1:4, function(i) {
+  m <- jags.model(textConnection(txt), dat, quiet = TRUE, n.adapt = 1000,
+    inits = list(.RNG.name = "base::Mersenne-Twister", .RNG.seed = 430 + i,
+                 sigma_L = c(.3, .6, 1, 1.5)[i], sigma_T = c(1.5, 1, .6, .3)[i]))
+  update(m, 2000, progress.bar = "none")
+  coda.samples(m, c("alpha", "log_A", "log_L", "log_T", "sigma_L", "sigma_T",
+                    if (use_m) c("b", "sigma_m"), if (sel$series) "sigma_u"),
+               n.iter = 8000, thin = 2, progress.bar = "none")[[1]]
+})
+jf <- coda::as.mcmc.list(chains); z <- as.matrix(jf)
+A <- z[, sprintf("log_A[%d]", 1:nT)]; LL <- z[, sprintf("log_L[%d]", 1:6)]
+eta <- z[, "alpha"] + A[, worlds$blue] - A[, worlds$red]
+if (sel$series) { set.seed(431)
+  us <- match(worlds$series, unique(worlds$series))
+  U <- matrix(rnorm(nrow(z) * max(us)), nrow(z)) * z[, "sigma_u"]
+  eta <- eta + sweep(U[, us], 2, worlds$sgn, "*") }
+pj <- colMeans(plogis(eta))
+
+print(knitr::kable(tibble(
+  max_rhat = max(coda::gelman.diag(jf, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]),
+  min_ess = min(coda::effectiveSize(jf)), bce = mean(bce(pj, y)),
+  correct = sum((pj >= .5) == y), max_gap_vs_laplace = max(abs(pj - P$Selected))), digits = 4))
+
+hyper <- intersect(c("alpha", "b", "sigma_m", "sigma_u", "sigma_L", "sigma_T"), colnames(z))
+print(knitr::kable(t(apply(z[, hyper], 2, quantile, c(.025, .5, .975))), digits = 3))
+
+rel <- exp(LL - rowMeans(LL))
+print(knitr::kable(tibble(league = six_leagues, median_L = apply(rel, 2, median),
+  low_95 = apply(rel, 2, quantile, .025), high_95 = apply(rel, 2, quantile, .975)) |>
+  arrange(desc(median_L)), digits = 2))
+Ar <- exp(A - rowMeans(LL))
+print(knitr::kable(teams |> mutate(median_A = apply(Ar, 2, median),
+  low_95 = apply(Ar, 2, quantile, .025), high_95 = apply(Ar, 2, quantile, .975),
+  p_strongest = tabulate(max.col(Ar, "first"), nT) / nrow(Ar)) |> slice_max(median_A, n = 10), digits = 3))
+}
+```

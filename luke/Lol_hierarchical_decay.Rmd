@@ -1,0 +1,320 @@
+---
+title: "Product-strength model with time decay"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+library(tidyverse)
+library(rjags)
+cores <- max(1, parallel::detectCores() - 2)
+```
+
+## Idea
+
+The product-strength model is unchanged: $\text{logit}(p_g) = \alpha + \log A_{\text{blue}} - \log A_{\text{red}}$, with $A = L \times T$. What changes is how much each past game counts. A game played $d_g$ days before the prediction date gets weight
+
+$$w_g = 0.5^{\,d_g / H}$$
+
+and its likelihood is raised to that power:
+
+$$p(\theta \mid y) \propto p(\theta) \prod_g \left[p_g^{y_g}(1-p_g)^{1-y_g}\right]^{w_g}$$
+
+$H$ is the half-life: a game $H$ days old counts half as much as one played today. $H = \infty$ is the unweighted model. $L$ still cancels in regional games.
+
+$H$ is chosen by forecasting pre-Worlds games. Worlds results are not used to choose it.
+
+## Data
+
+```{r data}
+six_leagues   <- c("CBLOL", "LCK", "LCP", "LCS", "LEC", "LPL")
+international <- c("FST", "MSI")
+worlds_start  <- as.POSIXct("2026-10-15 18:16:33", tz = "UTC")
+lpl_qualifier <- c("13506-13506", "13507-13507", "13508-13508")
+
+games <- read_csv("../data/2026_LoL_esports_match_data_from_OraclesElixir.csv",
+                  show_col_types = FALSE) |>
+  filter(position == "team") |>
+  transmute(
+    gameid,
+    played_at = as.POSIXct(date, tz = "UTC"),
+    league = if_else(league %in% "WLDs" & played_at < worlds_start &
+                       str_remove(gameid, "_game_[0-9]+$") %in% lpl_qualifier,
+                     "LPL", league),
+    side = str_to_lower(side),
+    team = str_trim(teamname),
+    win = result
+  ) |>
+  filter(league %in% c(six_leagues, international, "WLDs")) |>
+  pivot_wider(
+    id_cols = c(gameid, played_at, league),
+    names_from = side, values_from = c(team, win),
+    names_glue = "{side}_{.value}"
+  )
+
+stopifnot(
+  !anyNA(games),
+  !anyDuplicated(games$gameid),
+  all(games$blue_win + games$red_win == 1)
+)
+
+train <- games |> filter(league != "WLDs", played_at < worlds_start)
+test  <- games |> filter(league == "WLDs", played_at >= worlds_start)
+stopifnot(
+  !any(games$league == "WLDs" & games$played_at < worlds_start),
+  max(train$played_at) < min(test$played_at)
+)
+
+# A team's league comes from its pre-Worlds domestic games
+teams <- train |>
+  filter(league %in% six_leagues) |>
+  pivot_longer(c(blue_team, red_team), values_to = "team") |>
+  distinct(team, home = league) |>
+  arrange(team)
+stopifnot(!anyDuplicated(teams$team))
+
+add_ids <- function(d) {
+  d <- d |> mutate(
+    blue = match(blue_team, teams$team),
+    red  = match(red_team, teams$team),
+    cross_league = teams$home[blue] != teams$home[red]
+  )
+  stopifnot(!anyNA(d$blue), !anyNA(d$red))
+  d
+}
+train <- add_ids(train)
+test  <- add_ids(test)
+
+bind_rows(Train = train, Test = test, .id = "set") |>
+  group_by(set) |>
+  summarise(games = n(), cross_league = sum(cross_league),
+            teams = n_distinct(c(blue_team, red_team)),
+            blue_win_rate = mean(blue_win)) |>
+  knitr::kable(digits = 3)
+```
+
+## Fitting function
+
+Choosing $H$ and updating after every game takes many refits, so these use a Laplace (normal) approximation to the posterior, with $\sigma_L$ and $\sigma_T$ set to their approximate posterior mode. JAGS checks it below.
+
+```{r laplace}
+train <- arrange(train, played_at, gameid)
+test  <- arrange(test, played_at, gameid)
+nT <- nrow(teams)
+k  <- 1 + 6 + nT
+home_id <- match(teams$home, six_leagues)
+
+design <- function(d) {
+  X <- matrix(0, nrow(d), k)
+  i <- seq_len(nrow(d))
+  X[, 1] <- 1
+  for (s in 1:2) {
+    id <- if (s == 1) d$blue else d$red
+    v  <- if (s == 1) 1 else -1
+    a <- cbind(i, 1 + home_id[id]); X[a] <- X[a] + v   # cancels if same league
+    b <- cbind(i, 7 + id);          X[b] <- X[b] + v
+  }
+  X
+}
+
+weights_at <- function(d, when, H) {
+  age <- as.numeric(difftime(when, d$played_at, units = "days"))
+  stopifnot(all(age > 0))
+  0.5^(age / H)
+}
+
+fit_laplace <- function(d, w) {
+  X <- design(d); y <- d$blue_win; theta0 <- rep(0, k)
+  inner <- function(ls) {
+    prec <- c(1, rep(exp(-2 * ls[1]), 6), rep(exp(-2 * ls[2]), nT))
+    th <- theta0
+    obj <- function(t) { e <- drop(X %*% t)
+      sum(w * (y * e + plogis(-e, log.p = TRUE) )) - sum(prec * t^2) / 2 }
+    for (it in 1:50) {
+      p <- plogis(drop(X %*% th))
+      H <- crossprod(X * sqrt(w * p * (1 - p))); diag(H) <- diag(H) + prec
+      st <- drop(solve(H, crossprod(X, w * (y - p)) - prec * th))
+      f <- 1; while (obj(th + f * st) < obj(th) - 1e-9 && f > 1e-4) f <- f / 2
+      th <- th + f * st
+      if (max(abs(st)) < 1e-7) break
+    }
+    theta0 <<- th
+    R <- chol(H)
+    # log marginal + half-normal priors + log-scale Jacobian
+    val <- obj(th) + sum(log(prec)) / 2 - sum(log(diag(R))) -
+      sum(exp(2 * ls)) / 2 + sum(ls)
+    list(val = val, th = th, V = chol2inv(R))
+  }
+  o <- optim(log(c(0.8, 0.8)), function(ls) -inner(ls)$val, method = "L-BFGS-B",
+             lower = log(0.02), upper = log(5))
+  stopifnot(o$convergence == 0)
+  c(inner(o$par)[c("th", "V")], list(sigma = exp(o$par)))
+}
+
+z <- qnorm((1:200 - 0.5) / 200)
+predict_laplace <- function(f, d) {
+  X <- design(d); m <- drop(X %*% f$th); s <- sqrt(rowSums((X %*% f$V) * X))
+  rowMeans(plogis(m + outer(s, z)))
+}
+bce <- function(p, y) -(y * log(p) + (1 - y) * log(1 - p))
+pmap_cores <- function(x, f) {
+  r <- parallel::mclapply(x, f, mc.cores = cores, mc.preschedule = FALSE)
+  stopifnot(!any(map_lgl(r, inherits, "try-error")))
+  r
+}
+```
+
+## Choosing the half-life (pre-Worlds only)
+
+From June 1 until Worlds, each week is forecast using only earlier games. The half-life with the lowest BCE over all those forecasts is used.
+
+```{r tune}
+half_lives <- c(14, 30, 60, 90, 120, 180, 365, Inf)
+weeks <- seq(as.POSIXct("2026-06-01", tz = "UTC"), worlds_start, by = "7 days")
+grid <- expand_grid(H = half_lives, start = weeks)
+
+tuned <- pmap_cores(seq_len(nrow(grid)), function(i) {
+  H <- grid$H[i]; s <- grid$start[i]
+  past <- filter(train, played_at < s)
+  nxt  <- filter(train, played_at >= s, played_at < s + 7 * 86400)
+  if (nrow(nxt) == 0) return(NULL)
+  p <- predict_laplace(fit_laplace(past, weights_at(past, s, H)), nxt)
+  tibble(H, gameid = nxt$gameid, cross = nxt$cross_league, loss = bce(p, nxt$blue_win))
+}) |> bind_rows()
+
+tuning <- tuned |> group_by(H) |>
+  summarise(games = n(), bce = mean(loss), cross_games = sum(cross),
+            bce_cross_league = mean(loss[cross]), .groups = "drop")
+best_H <- tuning$H[which.min(tuning$bce)]
+knitr::kable(tuning, digits = 4)
+best_H
+
+# Best half-life vs no decay: paired difference, resampling matchup-days
+tuned_wide <- tuned |> pivot_wider(names_from = H, values_from = loss)
+gap <- tuned_wide[[as.character(best_H)]] - tuned_wide[["Inf"]]
+grp <- train[match(tuned_wide$gameid, train$gameid), ] |>
+  transmute(g = paste(as.Date(played_at), pmin(blue, red), pmax(blue, red))) |> pull(g)
+boot_gap <- function(d, g) {
+  set.seed(431); s <- split(d, g)
+  b <- replicate(5000, mean(unlist(s[sample(length(s), replace = TRUE)])))
+  round(c(difference = mean(d), quantile(b, c(0.025, 0.975))), 4)
+}
+boot_gap(gap, grp)
+```
+
+## How much data is left?
+
+```{r ess}
+w <- weights_at(train, worlds_start, best_H)
+tibble(games = c("All", "Cross-league"),
+       count = c(length(w), sum(train$cross_league)),
+       sum_of_weights = c(sum(w), sum(w[train$cross_league]))) |>
+  knitr::kable(digits = 1)
+train |> mutate(w = w) |> group_by(event = if_else(league %in% international, league, "Regional")) |>
+  summarise(games = n(), mean_weight = mean(w)) |> knitr::kable(digits = 3)
+```
+
+## Worlds: fixed and game-by-game
+
+```{r worlds}
+run_fixed <- function(H) predict_laplace(
+  fit_laplace(train, weights_at(train, min(test$played_at) + 1, H)), test)
+
+run_seq <- function(H) unlist(pmap_cores(seq_len(nrow(test)), function(i) {
+  past <- bind_rows(train, test[seq_len(i - 1), ])
+  predict_laplace(fit_laplace(past, weights_at(past, test$played_at[i], H)), test[i, ])
+}))
+
+preds <- list(
+  "No decay, fixed"          = run_fixed(Inf),
+  "Decay, fixed"             = run_fixed(best_H),
+  "No decay, game-by-game"   = run_seq(Inf),
+  "Decay, game-by-game"      = run_seq(best_H)
+)
+score <- function(p) tibble(bce = mean(bce(p, test$blue_win)),
+                           brier = mean((p - test$blue_win)^2),
+                           correct = sum((p >= 0.5) == test$blue_win))
+map_dfr(c(preds, list("Training Blue win rate" = rep(mean(train$blue_win), nrow(test)))),
+        score, .id = "model") |> knitr::kable(digits = 4)
+
+wg <- paste(as.Date(test$played_at), pmin(test$blue, test$red), pmax(test$blue, test$red))
+L <- map(preds, bce, y = test$blue_win)
+# Decay minus no decay (negative favors decay), with 95% bootstrap interval
+rbind(fixed = boot_gap(L[[2]] - L[[1]], wg), game_by_game = boot_gap(L[[4]] - L[[3]], wg))
+```
+
+## JAGS check
+
+The weighted likelihood uses the "ones trick": a 1 observed with probability (likelihood)$^{w}$.
+
+```{r jags}
+decay_model <- "
+model {
+  for (g in 1:N) {
+    logit(p[g]) <- alpha + log_A[blue[g]] - log_A[red[g]]
+    lik[g] <- pow(y[g] * p[g] + (1 - y[g]) * (1 - p[g]), w[g])
+    ones[g] ~ dbern(lik[g])
+  }
+  for (t in 1:N_teams) { log_A[t] ~ dnorm(log_L[league[t]], tau_T) }  # log L + log T
+  for (l in 1:6) { log_L[l] ~ dnorm(0, tau_L) }
+  alpha ~ dnorm(0, 1)
+  sigma_L ~ dnorm(0, 1) T(0,)
+  sigma_T ~ dnorm(0, 1) T(0,)
+  tau_L <- pow(sigma_L, -2)
+  tau_T <- pow(sigma_T, -2)
+}"
+run_chain <- function(H, i) {
+  m <- jags.model(textConnection(decay_model), quiet = TRUE, n.adapt = 1000,
+    data = list(N = nrow(train), y = train$blue_win, ones = rep(1, nrow(train)),
+                w = weights_at(train, min(test$played_at) + 1, H),
+                blue = train$blue, red = train$red, N_teams = nT, league = home_id),
+    inits = list(.RNG.name = "base::Mersenne-Twister", .RNG.seed = 430 + i))
+  update(m, 3000, progress.bar = "none")
+  x <- as.matrix(coda.samples(m, c("alpha", "log_A", "log_L", "sigma_L", "sigma_T"),
+                              n.iter = 20000, thin = 5, progress.bar = "none"))
+  # Only relative levels matter, so center each draw on the six-league mean
+  lev <- rowMeans(x[, sprintf("log_L[%d]", 1:6)])
+  j <- grepl("^log_", colnames(x)); x[, j] <- x[, j] - lev
+  coda::mcmc(x)
+}
+setups <- expand_grid(H = unique(c(Inf, best_H)), i = 1:4)
+chains <- pmap_cores(seq_len(nrow(setups)), function(r) run_chain(setups$H[r], setups$i[r]))
+
+jags_fits <- map(split(chains, factor(setups$H, unique(setups$H))), coda::as.mcmc.list)
+jags_pred <- map(jags_fits, function(f) {
+  x <- as.matrix(f); A <- x[, sprintf("log_A[%d]", 1:nT)]
+  colMeans(plogis(x[, "alpha"] + A[, test$blue] - A[, test$red]))
+})
+imap_dfr(jags_fits, function(f, n) tibble(
+  half_life = n,
+  max_rhat = max(coda::gelman.diag(f, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]),
+  min_ess = min(coda::effectiveSize(f)),
+  jags_bce = mean(bce(jags_pred[[n]], test$blue_win)),
+  jags_correct = sum((jags_pred[[n]] >= 0.5) == test$blue_win),
+  max_gap_vs_laplace = max(abs(jags_pred[[n]] - preds[[if (n == "Inf") 1 else 2]]))
+)) |> knitr::kable(digits = 4)
+```
+
+## Strengths just before Worlds
+
+```{r strengths}
+imap_dfr(jags_fits, function(f, n) {
+  x <- as.matrix(f)
+  tibble(half_life = n, league = six_leagues,
+         median_L = apply(exp(x[, sprintf("log_L[%d]", 1:6)]), 2, median))
+}) |> pivot_wider(names_from = half_life, values_from = median_L, names_prefix = "H = ") |>
+  knitr::kable(digits = 2)
+
+imap_dfr(jags_fits, function(f, n) {
+  A <- as.matrix(f)[, sprintf("log_A[%d]", 1:nT)]
+  tibble(half_life = n, team = teams$team, home = teams$home,
+         median_A = apply(exp(A), 2, median),
+         p_strongest = tabulate(max.col(A, "first"), nT) / nrow(A)) |>
+    slice_max(median_A, n = 8)
+}) |> knitr::kable(digits = 3)
+```
+
+```{r save}
+test |> select(gameid, played_at, blue_team, red_team, blue_win) |>
+  bind_cols(as_tibble(preds)) |> write_csv("decay_worlds_predictions.csv")
+```

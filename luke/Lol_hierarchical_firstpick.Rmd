@@ -1,0 +1,196 @@
+---
+title: "Product-strength model with side and first-pick effects"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+library(tidyverse)
+library(rjags)
+load.module("glm", quiet = TRUE)
+```
+
+## Model
+
+$$\text{logit}(p_g) = \alpha + \beta F_g + \log A_{\text{blue}} - \log A_{\text{red}}, \qquad A_t = L_{l(t)} T_t$$
+
+$F_g = +\tfrac12$ if Blue has first pick and $-\tfrac12$ if Red does, with $\alpha, \beta \sim N(0,1)$. All other priors are those of the product model. $\alpha$ is the Blue-side effect averaged equally over the two cases, and $\beta$ is the change in Blue's log-odds when first pick moves from Red to Blue. Setting $\beta = 0$ gives the original model, which is refit for comparison.
+
+## Data
+
+```{r data}
+six_leagues   <- c("CBLOL", "LCK", "LCP", "LCS", "LEC", "LPL")
+international <- c("FST", "MSI")
+worlds_start  <- as.POSIXct("2026-10-15 18:16:33", tz = "UTC")
+lpl_qualifier <- c("13506-13506", "13507-13507", "13508-13508")
+
+games <- read_csv("../data/2026_LoL_esports_match_data_from_OraclesElixir.csv",
+                  show_col_types = FALSE) |>
+  filter(position == "team") |>
+  transmute(
+    gameid,
+    played_at = as.POSIXct(date, tz = "UTC"),
+    league = if_else(league %in% "WLDs" & played_at < worlds_start &
+                       str_remove(gameid, "_game_[0-9]+$") %in% lpl_qualifier,
+                     "LPL", league),
+    side = str_to_lower(side),
+    team = str_trim(teamname),
+    win = result,
+    fp = firstPick
+  ) |>
+  filter(league %in% c(six_leagues, international, "WLDs")) |>
+  pivot_wider(
+    id_cols = c(gameid, played_at, league),
+    names_from = side, values_from = c(team, win, fp),
+    names_glue = "{side}_{.value}"
+  )
+
+stopifnot(
+  !anyNA(games),
+  !anyDuplicated(games$gameid),
+  all(games$blue_win + games$red_win == 1),
+  all(games$blue_fp + games$red_fp == 1)
+)
+
+train <- games |> filter(league != "WLDs", played_at < worlds_start)
+test  <- games |> filter(league == "WLDs", played_at >= worlds_start)
+stopifnot(
+  !any(games$league == "WLDs" & games$played_at < worlds_start),
+  max(train$played_at) < min(test$played_at)
+)
+
+# A team's league comes from its pre-Worlds domestic games
+teams <- train |>
+  filter(league %in% six_leagues) |>
+  pivot_longer(c(blue_team, red_team), values_to = "team") |>
+  distinct(team, home = league) |>
+  arrange(team)
+stopifnot(!anyDuplicated(teams$team))
+
+add_ids <- function(d) {
+  d <- d |> mutate(
+    blue = match(blue_team, teams$team),
+    red  = match(red_team, teams$team),
+    cross_league = teams$home[blue] != teams$home[red]
+  )
+  stopifnot(!anyNA(d$blue), !anyNA(d$red))
+  d
+}
+train <- add_ids(train) |> mutate(FP = blue_fp - 0.5)   # +1/2 Blue first pick, -1/2 Red
+test  <- add_ids(test)  |> mutate(FP = blue_fp - 0.5)
+
+bind_rows(Train = train, Test = test, .id = "set") |>
+  group_by(set) |>
+  summarise(games = n(), cross_league = sum(cross_league),
+            teams = n_distinct(c(blue_team, red_team)),
+            blue_win_rate = mean(blue_win),
+            blue_first_pick = mean(blue_fp)) |>
+  knitr::kable(digits = 3)
+```
+
+## Fit
+
+```{r fit}
+fp_model <- "
+model {
+  for (g in 1:N) {
+    y[g] ~ dbern(p[g])
+    logit(p[g]) <- alpha + beta * FP[g] + log_A[blue[g]] - log_A[red[g]]
+  }
+  for (t in 1:N_teams) {
+    log_A[t] <- log_L[league[t]] + log_T[t]
+    log_T[t] ~ dnorm(0, tau_T)
+  }
+  for (l in 1:6) { log_L[l] ~ dnorm(0, tau_L) }
+  alpha ~ dnorm(0, 1)
+  beta ~ dnorm(0, 1)
+  sigma_L ~ dnorm(0, 1) T(0,)
+  sigma_T ~ dnorm(0, 1) T(0,)
+  tau_L <- pow(sigma_L, -2)
+  tau_T <- pow(sigma_T, -2)
+}"
+nT <- nrow(teams)
+
+fit_one <- function(use_fp) {
+  txt <- fp_model
+  if (!use_fp) txt <- sub("beta ~ dnorm(0, 1)", "beta <- 0", txt, fixed = TRUE)
+  chains <- parallel::mclapply(1:4, function(i) {
+    m <- jags.model(textConnection(txt), quiet = TRUE, n.adapt = 1000,
+      data = list(N = nrow(train), y = train$blue_win, FP = train$FP,
+                  blue = train$blue, red = train$red, N_teams = nT,
+                  league = match(teams$home, six_leagues)),
+      inits = list(.RNG.name = "base::Mersenne-Twister", .RNG.seed = 430 + i,
+                   sigma_L = c(0.3, 0.6, 1, 1.5)[i], sigma_T = c(1.5, 1, 0.6, 0.3)[i]))
+    update(m, 2000, progress.bar = "none")
+    coda.samples(m, c("alpha", if (use_fp) "beta", "log_L", "log_A", "sigma_L", "sigma_T"),
+                 n.iter = 10000, thin = 2, progress.bar = "none")[[1]]
+  }, mc.cores = 4)
+  stopifnot(!any(map_lgl(chains, inherits, "try-error")))
+  coda::as.mcmc.list(chains)
+}
+fit_fp   <- fit_one(TRUE)
+fit_side <- fit_one(FALSE)
+
+map_dfr(list("Side only" = fit_side, "Side + first pick" = fit_fp), function(f) tibble(
+  max_rhat = max(coda::gelman.diag(f, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]),
+  min_ess = min(coda::effectiveSize(f))), .id = "model") |> knitr::kable(digits = 4)
+
+coda::traceplot(fit_fp[, c("alpha", "beta")])
+```
+
+## Effects
+
+```{r effects}
+x <- as.matrix(fit_fp)
+q <- function(v) c(median = median(v), quantile(v, c(0.025, 0.975)))
+rbind(
+  "alpha (log-odds)" = q(x[, "alpha"]),
+  "beta (log-odds)" = q(x[, "beta"]),
+  "P(Blue wins | equal teams, Blue first pick)" = q(plogis(x[, "alpha"] + x[, "beta"] / 2)),
+  "P(Blue wins | equal teams, Red first pick)" = q(plogis(x[, "alpha"] - x[, "beta"] / 2)),
+  "Difference in those probabilities" =
+    q(plogis(x[, "alpha"] + x[, "beta"] / 2) - plogis(x[, "alpha"] - x[, "beta"] / 2)),
+  "Side-only model: alpha" = q(as.matrix(fit_side)[, "alpha"]),
+  "Side-only model: P(Blue wins | equal teams)" = q(plogis(as.matrix(fit_side)[, "alpha"]))
+) |> knitr::kable(digits = 3)
+
+c(P_beta_positive = mean(x[, "beta"] > 0))
+```
+
+## Worlds
+
+```{r worlds}
+predict_test <- function(f) {
+  x <- as.matrix(f); A <- x[, sprintf("log_A[%d]", 1:nT)]
+  b <- if ("beta" %in% colnames(x)) x[, "beta"] else 0
+  colMeans(plogis(x[, "alpha"] + outer(b * rep(1, nrow(x)), test$FP) +
+                    A[, test$blue] - A[, test$red]))
+}
+p <- list("Side only" = predict_test(fit_side), "Side + first pick" = predict_test(fit_fp))
+bce <- function(p) -(test$blue_win * log(p) + (1 - test$blue_win) * log(1 - p))
+score <- function(p) tibble(bce = mean(bce(p)), brier = mean((p - test$blue_win)^2),
+                           correct = sum((p >= 0.5) == test$blue_win))
+map_dfr(c(p, list("Training Blue win rate" = rep(mean(train$blue_win), nrow(test)))),
+        score, .id = "model") |> knitr::kable(digits = 4)
+
+# BCE with first pick minus without, resampling matchup-days
+d <- bce(p[[2]]) - bce(p[[1]])
+s <- split(d, paste(as.Date(test$played_at), pmin(test$blue, test$red), pmax(test$blue, test$red)))
+set.seed(431)
+b <- replicate(10000, mean(unlist(s[sample(length(s), replace = TRUE)])))
+round(c(difference = mean(d), quantile(b, c(0.025, 0.975))), 4)
+c(max_change = max(abs(p[[2]] - p[[1]])), mean_change = mean(abs(p[[2]] - p[[1]])),
+  flipped = sum((p[[1]] >= 0.5) != (p[[2]] >= 0.5)))
+
+test |> group_by(first_pick = if_else(blue_fp == 1, "Blue", "Red")) |>
+  summarise(games = n(), actual_blue_win_rate = mean(blue_win)) |> knitr::kable(digits = 3)
+```
+
+## Top teams (pre-Worlds)
+
+```{r teams}
+A <- x[, sprintf("log_A[%d]", 1:nT)] - rowMeans(x[, sprintf("log_L[%d]", 1:6)])
+teams |> mutate(median_A = apply(exp(A), 2, median),
+                p_strongest = tabulate(max.col(A, "first"), nT) / nrow(A)) |>
+  slice_max(median_A, n = 5) |> knitr::kable(digits = 3)
+```

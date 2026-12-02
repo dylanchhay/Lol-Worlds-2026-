@@ -1,0 +1,324 @@
+---
+title: "Product-strength hierarchical model for Worlds 2026"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+library(tidyverse)
+library(rjags)
+load.module("glm", quiet = TRUE)  # block sampler for logistic regression
+```
+
+## The model
+
+Each league $l$ has a strength $L_l > 0$, and each team $t$ has its own strength $T_t > 0$. The two have independent priors. A team's absolute strength is their product:
+
+$$A_t = L_{l(t)} \times T_t$$
+
+The win probability is a logistic regression on the log absolute strengths of the two teams, plus a Blue-side adjustment $\alpha$:
+
+$$\text{logit}(p_g) = \alpha + \log A_{\text{blue}} - \log A_{\text{red}}, \qquad y_g \sim \text{Bernoulli}(p_g)$$
+
+Equivalently, the odds that Blue wins are $e^{\alpha} A_{\text{blue}} / A_{\text{red}}$.
+
+**Regional games.** Both teams have the same league, so $L$ cancels:
+
+$$\frac{A_{\text{blue}}}{A_{\text{red}}} = \frac{L_l T_{\text{blue}}}{L_l T_{\text{red}}} = \frac{T_{\text{blue}}}{T_{\text{red}}}$$
+
+A regional game therefore has no league-strength term in its likelihood.
+
+**International games.** The leagues differ, so the result informs both $L$ and $T$. (If two teams from one league meet at an international event, $L$ cancels there too.)
+
+**Priors.**
+
+$$\log L_l \sim N(0, \sigma_L^2), \quad \log T_t \sim N(0, \sigma_T^2), \quad \alpha \sim N(0, 1), \quad \sigma_L, \sigma_T \sim N^+(0, 1)$$
+
+The logs keep strengths positive, so a larger $L$ or $T$ always makes a team better. A value of 1 is the prior median.
+
+## Data
+
+Training data: pre-Worlds games of the six leagues, plus First Stand (FST) and MSI. Test data: Worlds. The 12 LPL regional qualifier games labeled `WLDs` in the file are treated as LPL games.
+
+```{r data}
+six_leagues   <- c("CBLOL", "LCK", "LCP", "LCS", "LEC", "LPL")
+international <- c("FST", "MSI")
+worlds_start  <- as.POSIXct("2026-10-15 18:16:33", tz = "UTC")
+lpl_qualifier <- c("13506-13506", "13507-13507", "13508-13508")
+
+games <- read_csv("../data/2026_LoL_esports_match_data_from_OraclesElixir.csv",
+                  show_col_types = FALSE) |>
+  filter(position == "team") |>
+  transmute(
+    gameid,
+    played_at = as.POSIXct(date, tz = "UTC"),
+    league = if_else(league %in% "WLDs" & played_at < worlds_start &
+                       str_remove(gameid, "_game_[0-9]+$") %in% lpl_qualifier,
+                     "LPL", league),
+    side = str_to_lower(side),
+    team = str_trim(teamname),
+    win = result
+  ) |>
+  filter(league %in% c(six_leagues, international, "WLDs")) |>
+  pivot_wider(
+    id_cols = c(gameid, played_at, league),
+    names_from = side, values_from = c(team, win),
+    names_glue = "{side}_{.value}"
+  )
+
+stopifnot(
+  !anyNA(games),
+  !anyDuplicated(games$gameid),
+  all(games$blue_win + games$red_win == 1)
+)
+
+train <- games |> filter(league != "WLDs", played_at < worlds_start)
+test  <- games |> filter(league == "WLDs", played_at >= worlds_start)
+stopifnot(
+  !any(games$league == "WLDs" & games$played_at < worlds_start),
+  max(train$played_at) < min(test$played_at)
+)
+
+# A team's league comes from its pre-Worlds domestic games
+teams <- train |>
+  filter(league %in% six_leagues) |>
+  pivot_longer(c(blue_team, red_team), values_to = "team") |>
+  distinct(team, home = league) |>
+  arrange(team)
+stopifnot(!anyDuplicated(teams$team))
+
+add_ids <- function(d) {
+  d <- d |> mutate(
+    blue = match(blue_team, teams$team),
+    red  = match(red_team, teams$team),
+    cross_league = teams$home[blue] != teams$home[red]
+  )
+  stopifnot(!anyNA(d$blue), !anyNA(d$red))
+  d
+}
+train <- add_ids(train)
+test  <- add_ids(test)
+
+bind_rows(Train = train, Test = test, .id = "set") |>
+  group_by(set) |>
+  summarise(games = n(), cross_league = sum(cross_league),
+            teams = n_distinct(c(blue_team, red_team)),
+            blue_win_rate = mean(blue_win)) |>
+  knitr::kable(digits = 3)
+```
+
+Only cross-league games compare leagues directly. The number available for each pair:
+
+```{r cross}
+train |>
+  filter(cross_league) |>
+  transmute(league_1 = pmin(teams$home[blue], teams$home[red]),
+            league_2 = pmax(teams$home[blue], teams$home[red])) |>
+  count(league_1, league_2, name = "games", sort = TRUE) |>
+  knitr::kable()
+```
+
+## Fit
+
+```{r model}
+product_model <- "
+model {
+  for (g in 1:N) {
+    y[g] ~ dbern(p[g])
+    logit(p[g]) <- alpha + log_A[blue[g]] - log_A[red[g]]
+  }
+
+  for (t in 1:N_teams) {
+    log_A[t] <- log_L[league[t]] + log_T[t]   # A = L * T
+    log_T[t] ~ dnorm(0, tau_T)
+  }
+
+  for (l in 1:N_leagues) {
+    log_L[l] ~ dnorm(0, tau_L)
+  }
+
+  alpha ~ dnorm(0, 1)
+  sigma_L ~ dnorm(0, 1) T(0,)
+  sigma_T ~ dnorm(0, 1) T(0,)
+  tau_L <- pow(sigma_L, -2)
+  tau_T <- pow(sigma_T, -2)
+}
+"
+
+fit_product <- function(d, n_iter = 10000) {
+  inits <- lapply(1:4, function(i) list(
+    .RNG.name = "base::Mersenne-Twister", .RNG.seed = 430 + i,
+    sigma_L = c(0.3, 0.6, 1, 1.5)[i], sigma_T = c(1.5, 1, 0.6, 0.3)[i]
+  ))
+  m <- jags.model(
+    textConnection(product_model),
+    data = list(
+      N = nrow(d), y = d$blue_win, blue = d$blue, red = d$red,
+      N_teams = nrow(teams), N_leagues = length(six_leagues),
+      league = match(teams$home, six_leagues)
+    ),
+    inits = inits, n.chains = 4, n.adapt = 1000, quiet = TRUE
+  )
+  update(m, 2000, progress.bar = "none")
+  coda.samples(m, c("alpha", "log_L", "log_T", "log_A", "sigma_L", "sigma_T"),
+               n.iter = n_iter, thin = 2, progress.bar = "none")
+}
+
+draws <- fit_product(train)
+post  <- as.matrix(draws)
+
+cols  <- function(name, n) paste0(name, "[", seq_len(n), "]")
+log_L <- post[, cols("log_L", 6)]
+log_T <- post[, cols("log_T", nrow(teams))]
+log_A <- post[, cols("log_A", nrow(teams))]
+stopifnot(all.equal(unname(log_A),
+                    unname(log_L[, match(teams$home, six_leagues)] + log_T)))
+```
+
+## Convergence
+
+```{r diagnostics}
+rhat <- coda::gelman.diag(draws, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]
+ess  <- coda::effectiveSize(draws)
+
+tibble(max_rhat = max(rhat), min_ess = min(ess),
+       lowest_ess_parameter = names(which.min(ess))) |>
+  knitr::kable(digits = 3)
+
+key <- c("alpha", "sigma_L", "sigma_T", cols("log_L", 6))
+tibble(parameter = key, rhat = rhat[key], ess = ess[key]) |>
+  knitr::kable(digits = 3)
+
+coda::traceplot(draws[, c("alpha", "sigma_L", "sigma_T")])
+```
+
+## Check: do regional games move league strength?
+
+Refit using regional games only. Since $L$ cancels in all of them, the posterior for league strength should match its prior: $\sigma_L$ has mean `r round(sqrt(2/pi), 2)`, and each $\log L$ has mean 0 and SD 1.
+
+```{r regional-check}
+regional_post <- as.matrix(fit_product(train |> filter(!cross_league)))
+
+tibble(parameter = c("sigma_L", paste("log L:", six_leagues)),
+       prior_mean = c(sqrt(2 / pi), rep(0, 6)),
+       prior_sd = c(sqrt(1 - 2 / pi), rep(1, 6)),
+       regional_only_mean = colMeans(regional_post[, c("sigma_L", cols("log_L", 6))]),
+       regional_only_sd = apply(regional_post[, c("sigma_L", cols("log_L", 6))], 2, sd)) |>
+  knitr::kable(digits = 2)
+```
+
+In the full fit, regional games can still affect $L$ *indirectly*. They tell us how good an international team is within its league, which changes how its international results are split between $L$ and $T$.
+
+## Blue-side advantage
+
+Probability that Blue wins between two teams of equal absolute strength:
+
+```{r blue}
+quantile(plogis(post[, "alpha"]), c(0.025, 0.5, 0.975)) |> round(3)
+```
+
+## League strength
+
+Only ratios of strengths affect predictions, so each draw is rescaled to make the geometric mean of the six leagues 1.
+
+```{r league}
+L_rel <- exp(log_L - rowMeans(log_L))
+top   <- max.col(L_rel, ties.method = "first")
+
+tibble(league = six_leagues,
+       median_L = apply(L_rel, 2, median),
+       low_95 = apply(L_rel, 2, quantile, 0.025),
+       high_95 = apply(L_rel, 2, quantile, 0.975),
+       prob_strongest = tabulate(top, 6) / nrow(L_rel)) |>
+  arrange(desc(median_L)) |>
+  knitr::kable(digits = 3)
+```
+
+## Team strength
+
+Absolute strength uses the same rescaling. Compare $T$ only within a league, and $A$ across leagues.
+
+```{r team}
+A_rel <- exp(log_A - rowMeans(log_L))
+rank_draws <- t(apply(-A_rel, 1, rank))
+
+team_summary <- teams |>
+  mutate(median_T = apply(exp(log_T), 2, median),
+         median_A = apply(A_rel, 2, median),
+         low_95_A = apply(A_rel, 2, quantile, 0.025),
+         high_95_A = apply(A_rel, 2, quantile, 0.975),
+         median_rank = apply(rank_draws, 2, median),
+         at_worlds = team %in% c(test$blue_team, test$red_team)) |>
+  arrange(desc(median_A))
+
+team_summary |> slice_head(n = 20) |> knitr::kable(digits = 2)
+```
+
+## Test on Worlds
+
+The parameters are never updated with Worlds results. Each prediction averages the win probability over the posterior draws.
+
+```{r predict}
+p_draws <- plogis(log_A[, test$blue] - log_A[, test$red] + post[, "alpha"])
+
+test <- test |> mutate(
+  p_blue = colMeans(p_draws),
+  predicted = if_else(p_blue >= 0.5, blue_team, red_team),
+  actual = if_else(blue_win == 1, blue_team, red_team)
+)
+
+score <- function(p, y) tibble(
+  brier = mean((p - y)^2),
+  log_loss = -mean(y * log(p) + (1 - y) * log(1 - p)),
+  accuracy = mean((p >= 0.5) == (y == 1))
+)
+
+bind_rows(
+  `Product model` = score(test$p_blue, test$blue_win),
+  `Training Blue win rate` = score(rep(mean(train$blue_win), nrow(test)), test$blue_win),
+  `Coin flip (0.5)` = score(rep(0.5, nrow(test)), test$blue_win),
+  .id = "prediction"
+) |>
+  # Accuracy is not meaningful for an exact coin flip
+  mutate(accuracy = if_else(str_detect(prediction, "Coin"), NA, accuracy)) |>
+  knitr::kable(digits = 3)
+```
+
+Lower Brier score and log loss are better. 
+
+### Calibration
+
+```{r calibration}
+test |>
+  mutate(p_favorite = pmax(p_blue, 1 - p_blue),
+         favorite_won = predicted == actual,
+         bin = cut(p_favorite, c(0.5, 0.6, 0.7, 0.8, 1), include.lowest = TRUE)) |>
+  group_by(bin) |>
+  summarise(games = n(), mean_predicted = mean(p_favorite),
+            actual_rate = mean(favorite_won)) |>
+  knitr::kable(digits = 3)
+```
+
+### Wins by team
+
+```{r wins}
+bind_rows(
+  test |> transmute(team = blue_team, win = blue_win, p = p_blue),
+  test |> transmute(team = red_team, win = red_win, p = 1 - p_blue)
+) |>
+  group_by(team) |>
+  summarise(games = n(), actual_wins = sum(win), expected_wins = sum(p)) |>
+  mutate(difference = actual_wins - expected_wins) |>
+  left_join(teams, by = "team") |>
+  arrange(desc(difference)) |>
+  knitr::kable(digits = 2)
+```
+
+### All games
+
+```{r all-games}
+test |>
+  arrange(played_at) |>
+  select(played_at, blue_team, red_team, p_blue, predicted, actual) |>
+  knitr::kable(digits = 3)
+```
