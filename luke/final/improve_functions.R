@@ -4,7 +4,7 @@ six_leagues  <- c("CBLOL", "LCK", "LCP", "LCS", "LEC", "LPL")
 worlds_start <- as.POSIXct("2026-10-15 18:16:33", tz = "UTC")
 lpl_qualifier <- c("13506-13506", "13507-13507", "13508-13508")
 
-games <- read_csv("../data/2026_LoL_esports_match_data_from_OraclesElixir.csv",
+games <- read_csv("../../data/2026_LoL_esports_match_data_from_OraclesElixir.csv",
                   show_col_types = FALSE, guess_max = 2e5) |>
   filter(position == "team") |>
   mutate(played_at = as.POSIXct(date, tz = "UTC"),
