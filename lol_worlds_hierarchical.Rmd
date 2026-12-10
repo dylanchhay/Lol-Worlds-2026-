@@ -1,0 +1,542 @@
+---
+title: "Predicting Worlds 2026 with a Hierarchical Bayesian Bradley–Terry Model"
+author: "Kevin — draft for group review"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: kable
+params:
+  data_file: "2026_LoL_esports_match_data_from_OraclesElixir.csv"
+  quick: false        # true = short MCMC runs for a fast test knit (results NOT for the writeup)
+  run_tuning: true    # false = skip the half-life search and use `half_life` below
+  half_life: 120      # days; used when run_tuning = false (120 was the MSI-validation choice)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, cache = TRUE,
+                      fig.width = 7, fig.height = 4.5)
+# Invalidate the cache whenever the parameters or the data file change
+knitr::opts_chunk$set(cache.extra = list(params, unname(tools::md5sum(params$data_file))))
+```
+
+# Overview
+
+**What we're doing.** We want to predict the winner of each of the 98 games at Worlds 2026, using only games played earlier in the season: the Winter, Spring and Summer splits of the six leagues with international representation (LCK, LPL, LEC, LCS, CBLOL, LCP), plus First Stand and MSI. The Worlds games are held out completely and used only to score the final predictions.
+
+**The idea of the model.** Every team has an unknown *strength*. When two teams play, the stronger one is more likely to win, and the size of the gap sets how much more likely. Teams in the same league are assumed to have something in common: a team's strength is drawn from a distribution centered on its league's typical strength. That is the "hierarchical" part. It lets a team with few games borrow information from its league, and it lets the few international games inform the comparison between whole leagues.
+
+**What this document contains.** We fit three versions of the model, in the order we built them:
+
+1. **Team strength only** — the baseline hierarchical Bradley–Terry model.
+2. **+ side and first pick** — adds a blue-side effect and a first-pick effect.
+3. **Side only, with older games down-weighted** — drops first pick (its effect was essentially zero) and makes recent games count more, with the down-weighting rate chosen on a validation split (MSI), not on Worlds.
+
+Each model is scored on the held-out Worlds games with Brier score, log loss and accuracy. Model 3 is our current final model, and its full prediction table is in Section 9.
+
+**How to run it.** Put the Oracle's Elixir 2026 CSV in the same folder as this file and knit. The full knit takes roughly 30–60 minutes, almost all of it MCMC (model 3's weighted likelihood is the slow part). Fitted chunks are cached, so later knits are fast unless you change those chunks. For a quick test that the code runs, knit with `params = list(quick = TRUE)`; the numbers from a quick knit are not reliable.
+
+```{r packages, cache = FALSE}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(knitr)
+library(rjags)   # requires JAGS (https://mcmc-jags.sourceforge.io) to be installed
+library(coda)
+library(parallel)
+
+# MCMC settings used for every fit
+mcmc <- if (isTRUE(params$quick)) {
+  list(n_chains = 2, n_adapt = 500, n_burn = 1000, n_iter = 2000, thin = 1)
+} else {
+  list(n_chains = 4, n_adapt = 2000, n_burn = 10000, n_iter = 20000, thin = 4)
+}
+str(mcmc)
+```
+
+# Data
+
+The data preparation below is unchanged from our shared code, except that the file path comes from the document's parameters. It keeps one row per game, with the blue and red team names and who won. It assigns each team to its home league based on its pre-Worlds domestic games. (The three LPL regional-qualifier series that Oracle's Elixir labels as Worlds are relabeled as LPL games.) Then it splits the data into training games (everything before Worlds) and test games (Worlds).
+
+```{r data}
+six_leagues   <- c("CBLOL", "LCK", "LCP", "LCS", "LEC", "LPL")
+international <- c("FST", "MSI")
+worlds_start  <- as.POSIXct("2026-10-15 18:16:33", tz = "UTC")
+lpl_qualifier <- c("13506-13506", "13507-13507", "13508-13508")
+
+games <- read_csv(params$data_file, show_col_types = FALSE) |>
+  filter(position == "team") |>
+  transmute(
+    gameid,
+    played_at = as.POSIXct(date, tz = "UTC"),
+    league = if_else(league %in% "WLDs" & played_at < worlds_start &
+                       str_remove(gameid, "_game_[0-9]+$") %in% lpl_qualifier,
+                     "LPL", league),
+    side = str_to_lower(side),
+    team = str_trim(teamname),
+    win = result
+  ) |>
+  filter(league %in% c(six_leagues, international, "WLDs")) |>
+  pivot_wider(
+    id_cols = c(gameid, played_at, league),
+    names_from = side, values_from = c(team, win),
+    names_glue = "{side}_{.value}"
+  )
+
+stopifnot(
+  !anyNA(games),
+  !anyDuplicated(games$gameid),
+  all(games$blue_win + games$red_win == 1)
+)
+
+train <- games |> filter(league != "WLDs", played_at < worlds_start)
+test  <- games |> filter(league == "WLDs", played_at >= worlds_start)
+stopifnot(
+  !any(games$league == "WLDs" & games$played_at < worlds_start),
+  max(train$played_at) < min(test$played_at)
+)
+
+# A team's league comes from its pre-Worlds domestic games
+teams <- train |>
+  filter(league %in% six_leagues) |>
+  pivot_longer(c(blue_team, red_team), values_to = "team") |>
+  distinct(team, home = league) |>
+  arrange(team)
+stopifnot(!anyDuplicated(teams$team))
+
+add_ids <- function(d) {
+  d <- d |> mutate(
+    blue = match(blue_team, teams$team),
+    red  = match(red_team, teams$team),
+    cross_league = teams$home[blue] != teams$home[red]
+  )
+  stopifnot(!anyNA(d$blue), !anyNA(d$red))
+  d
+}
+train <- add_ids(train)
+test  <- add_ids(test)
+
+bind_rows(Train = train, Test = test, .id = "set") |>
+  group_by(set) |>
+  summarise(games = n(), cross_league = sum(cross_league),
+            teams = n_distinct(c(blue_team, red_team)),
+            blue_win_rate = mean(blue_win)) |>
+  kable(digits = 3)
+```
+
+Model 2 also needs to know which team had first pick. Under the First Selection rule, side and first pick are no longer tied together (blue does not automatically pick first), so we take the `firstPick` column for the blue side of each game.
+
+```{r first-pick}
+fp <- read_csv(params$data_file, show_col_types = FALSE,
+               col_select = c(gameid, position, side, firstPick)) |>
+  filter(position == "team", tolower(side) == "blue") |>
+  transmute(gameid, blue_fp = firstPick)
+stopifnot(!anyDuplicated(fp$gameid))
+
+train <- left_join(train, fp, by = "gameid")
+test  <- left_join(test,  fp, by = "gameid")
+stopifnot(!anyNA(train$blue_fp), !anyNA(test$blue_fp))
+
+bind_rows(Train = train, Test = test, .id = "set") |>
+  group_by(set) |>
+  summarise(games = n(), blue_has_first_pick = sum(blue_fp),
+            share = mean(blue_fp)) |>
+  kable(digits = 3)
+
+regions <- sort(unique(teams$home))
+region_id <- match(teams$home, regions)
+```
+
+The table below shows how the training games are spread across leagues and events. The 113 cross-league training games, from First Stand and MSI, are the only direct evidence of how the leagues compare. That is where the hierarchy and the priors matter most.
+
+```{r data-overview}
+train |> count(league) |> kable()
+```
+
+# The model
+
+## In plain English
+
+Each team $j$ has a strength $\theta_j$. The chance that the blue team beats the red team depends only on the difference in their strengths, passed through the logistic function so that it lands between 0 and 1. Each team's strength is drawn from a bell curve centered on its league's strength $\mu_r$. The league strengths are themselves drawn from a bell curve centered at 0. Two spread parameters control how much pooling happens: $\sigma$ (how different teams within a league are) and $\tau$ (how different the leagues are from each other). Because only *differences* in strength affect who wins, the overall level is not identified. Centering the league strengths at a fixed 0 is what pins it down.
+
+## Formally
+
+For game $g$, with $y_g = 1$ if blue wins,
+
+$$
+y_g \sim \text{Bernoulli}(p_g), \qquad
+\text{logit}(p_g) = \theta_{\text{blue}[g]} - \theta_{\text{red}[g]} \;(+\; \text{game-level effects in models 2–3}),
+$$
+
+$$
+\theta_j \mid \mu, \sigma \sim N\!\left(\mu_{r[j]}, \sigma^2\right), \qquad
+\mu_r \mid \tau \sim N\!\left(0, \tau^2\right), \qquad r = 1, \dots, 6,
+$$
+
+$$
+\sigma \sim N^{+}(0, 1), \qquad \tau \sim N^{+}(0, 1),
+$$
+
+where $r[j]$ is team $j$'s league and $N^{+}(0,1)$ is a half-normal with scale 1. On the logit scale, a strength gap of 1 means roughly a 73% win probability, so scale 1 is a weakly informative choice.
+
+**Implementation note: the non-centered parameterization.** We write the same model as $\theta_j = \mu_{r[j]} + \sigma z_j$ and $\mu_r = \tau w_r$, with $z_j, w_r \sim N(0, 1)$. It is mathematically the same model, but it samples much better in JAGS. With the direct ("centered") form, the chains struggled to separate a league's $\mu_r$ from its teams' $\theta_j$, because cross-league games are rare. (In our first run, $\hat R$ reached 1.05 and the minimum effective sample size was about 200.) Also note that JAGS's `dnorm(mean, precision)` takes a precision, not a standard deviation. That is why standard normals are written `dnorm(0, 1)`.
+
+## Prediction
+
+For a Worlds game between blue team $i$ and red team $k$, the prediction is the posterior predictive probability that blue wins. It is the win probability averaged over the posterior, estimated by averaging across the $S$ MCMC draws:
+
+$$
+P(Y^{\text{new}} = 1 \mid \mathbf{y}) \approx \frac{1}{S}\sum_{s=1}^{S} \text{logit}^{-1}\!\left(\theta_i^{(s)} - \theta_k^{(s)} \;(+\; \text{game-level effects})\right).
+$$
+
+We predict blue as the winner when this is at least 0.5.
+
+## Scoring
+
+We report three scores on the 98 Worlds games:
+
+- **Brier score**, $\frac{1}{n}\sum (p_g - y_g)^2$, lower is better.
+- **Log loss**, $-\frac{1}{n}\sum [y_g \log p_g + (1-y_g)\log(1-p_g)]$, lower is better.
+- **Accuracy**, the share of correctly called winners.
+
+Brier and log loss are *strictly proper* scoring rules: they are optimized in expectation by reporting the true probability, so they reward well-calibrated probabilities. Accuracy only checks which side of 0.5 the probability falls on. That makes it intuitive but noisy: a few near-50/50 games crossing the line can move it several points. We therefore compare models mainly on log loss and Brier, and report accuracy alongside.
+
+```{r helpers, cache = FALSE}
+score <- function(p, y) tibble(
+  brier = mean((p - y)^2),
+  log_loss = -mean(y * log(p) + (1 - y) * log(1 - p)),
+  accuracy = mean((p >= 0.5) == (y == 1))
+)
+
+# Fit a JAGS model given as a string; returns an mcmc.list
+run_jags <- function(model_string, data, monitor, seed, settings = mcmc) {
+  inits <- lapply(seq_len(settings$n_chains), function(i)
+    list(.RNG.name = "base::Mersenne-Twister", .RNG.seed = seed * 100 + i))
+  m <- jags.model(textConnection(model_string), data = data, inits = inits,
+                  n.chains = settings$n_chains, n.adapt = settings$n_adapt, quiet = TRUE)
+  update(m, settings$n_burn, progress.bar = "none")
+  coda.samples(m, monitor, n.iter = settings$n_iter, thin = settings$thin,
+               progress.bar = "none")
+}
+
+# Convergence summary: R-hat and effective sample size for the non-team parameters
+diagnostics <- function(s) {
+  rh  <- gelman.diag(s, multivariate = FALSE)$psrf[, 1]
+  ess <- effectiveSize(s)
+  keep <- !grepl("^theta", names(rh))
+  list(overall = tibble(max_Rhat = max(rh), min_ESS = min(ess), draws = nrow(as.matrix(s))),
+       params  = tibble(param = names(rh)[keep], Rhat = rh[keep], ESS = ess[keep]))
+}
+
+# Posterior predictive P(blue wins) for a set of games: average inverse-logit over draws.
+# Adds alpha and/or beta automatically if they were sampled (first pick coded +1 blue / -1 red)
+predict_blue <- function(s, games) {
+  M  <- as.matrix(s)
+  th <- M[, paste0("theta[", seq_len(nrow(teams)), "]"), drop = FALSE]
+  eta <- th[, games$blue, drop = FALSE] - th[, games$red, drop = FALSE]
+  if ("alpha" %in% colnames(M)) eta <- eta + M[, "alpha"]
+  if ("beta"  %in% colnames(M)) eta <- eta + outer(M[, "beta"], 2 * games$blue_fp - 1)
+  colMeans(plogis(eta))
+}
+
+post_summary <- function(X, names) tibble(
+  name = names, mean = colMeans(X), sd = apply(X, 2, sd),
+  q2.5 = apply(X, 2, quantile, 0.025), q97.5 = apply(X, 2, quantile, 0.975))
+
+jags_data <- function(d) list(
+  y = d$blue_win, blue = d$blue, red = d$red, region = region_id,
+  G = nrow(d), J = nrow(teams), R = length(regions))
+```
+
+# Model 1: team strength only
+
+This is the model exactly as written in Section 3, with no game-level effects.
+
+```{r model1-spec, cache = FALSE}
+model1 <- "
+model {
+  for (g in 1:G) {
+    y[g] ~ dbern(p[g])
+    logit(p[g]) <- theta[blue[g]] - theta[red[g]]
+  }
+  for (j in 1:J) {                       # team level (non-centered)
+    z[j] ~ dnorm(0, 1)
+    theta[j] <- mu[region[j]] + sigma * z[j]
+  }
+  for (r in 1:R) {                       # league level (non-centered)
+    w[r] ~ dnorm(0, 1)
+    mu[r] <- tau * w[r]
+  }
+  sigma ~ dnorm(0, 1) T(0,)              # half-normal(0, 1) hyperpriors
+  tau   ~ dnorm(0, 1) T(0,)
+}"
+```
+
+```{r model1-fit}
+fit1 <- run_jags(model1, jags_data(train), c("theta", "mu", "sigma", "tau"), seed = 1)
+```
+
+```{r model1-diag}
+d1 <- diagnostics(fit1)
+kable(d1$overall, digits = 4)
+p1 <- predict_blue(fit1, test)
+```
+
+# Model 2: adding side and first pick
+
+## In plain English
+
+Blue side wins somewhat more often than red in professional play. Model 2 asks whether that holds after accounting for team strength, and whether having first pick matters too. Both are known before the game starts, so they can legitimately be used for prediction.
+
+## Formally
+
+$$
+\text{logit}(p_g) = \theta_{\text{blue}[g]} - \theta_{\text{red}[g]} + \alpha + \beta f_g, \qquad
+f_g = \begin{cases} +1 & \text{blue has first pick} \\ -1 & \text{red has first pick,} \end{cases}
+$$
+
+with $\alpha, \beta \sim N(0, 1)$. Here $\alpha$ is blue's log-odds edge between equal teams, averaged over who picks first. Between equal teams, blue wins with probability $\text{logit}^{-1}(\alpha + \beta)$ when it has first pick and $\text{logit}^{-1}(\alpha - \beta)$ when it doesn't.
+
+```{r model2-spec, cache = FALSE}
+model2 <- "
+model {
+  for (g in 1:G) {
+    y[g] ~ dbern(p[g])
+    logit(p[g]) <- theta[blue[g]] - theta[red[g]] + alpha + beta * fp[g]
+  }
+  for (j in 1:J) {
+    z[j] ~ dnorm(0, 1)
+    theta[j] <- mu[region[j]] + sigma * z[j]
+  }
+  for (r in 1:R) {
+    w[r] ~ dnorm(0, 1)
+    mu[r] <- tau * w[r]
+  }
+  alpha ~ dnorm(0, 1)                    # blue-side effect
+  beta  ~ dnorm(0, 1)                    # first-pick effect
+  sigma ~ dnorm(0, 1) T(0,)
+  tau   ~ dnorm(0, 1) T(0,)
+}"
+```
+
+```{r model2-fit}
+fit2 <- run_jags(model2, c(jags_data(train), list(fp = 2 * train$blue_fp - 1)),
+                 c("theta", "mu", "sigma", "tau", "alpha", "beta"), seed = 2)
+```
+
+```{r model2-results}
+d2 <- diagnostics(fit2)
+kable(d2$overall, digits = 4)
+M2 <- as.matrix(fit2)
+post_summary(M2[, c("alpha", "beta")], c("alpha (blue side)", "beta (first pick)")) |>
+  mutate(`P(>0)` = colMeans(M2[, c("alpha", "beta")] > 0)) |>
+  kable(digits = 3)
+p2 <- predict_blue(fit2, test)
+```
+
+Between two equal teams, blue wins with posterior mean probability `r round(mean(plogis(M2[, "alpha"] + M2[, "beta"])), 3)` when it has first pick and `r round(mean(plogis(M2[, "alpha"] - M2[, "beta"])), 3)` when it doesn't. The side effect is clearly positive, but the first-pick effect is essentially zero: teams seem to make good use of whichever draft slot they end up with. So Model 3 keeps side and drops first pick.
+
+# Model 3: side only, with older games down-weighted
+
+## In plain English
+
+Teams change over a season: rosters shift, the game is patched, and teams improve or fall off. Worlds is at the very end of the year, but Models 1–2 treat a game from January as just as informative as one from September. Model 3 lets recent games count more. Each game's contribution to the likelihood is discounted by its age, with a *half-life*: a game played $h$ days before Worlds counts half as much as one played just before it.
+
+## Formally
+
+Game $g$ contributes $p(y_g \mid \theta, \alpha)^{w_g}$ to the likelihood instead of $p(y_g \mid \theta, \alpha)$, where
+
+$$
+w_g = 0.5^{\,\Delta t_g / h}, \qquad \text{logit}(p_g) = \theta_{\text{blue}[g]} - \theta_{\text{red}[g]} + \alpha,
+$$
+
+$\Delta t_g$ is the number of days between game $g$ and the reference date (the start of the tournament being predicted), and $h$ is the half-life. Setting every $w_g = 1$ recovers the ordinary likelihood. Priors are as in Model 2, without $\beta$.
+
+**Implementation note: the "ones trick."** `dbern` has no weights argument. Instead, we compute each game's log-likelihood $\ell_g$ and add a dummy observation equal to 1, with probability $\exp(w_g \ell_g)$. Its likelihood contribution is then exactly $p(y_g \mid \cdot)^{w_g}$. Since $\ell_g \le 0$ and $w_g \ge 0$, this probability is always valid. The trick works but makes this model noticeably slower to fit than the others.
+
+```{r model3-spec, cache = FALSE}
+model3 <- "
+model {
+  for (g in 1:G) {
+    logit(p[g]) <- theta[blue[g]] - theta[red[g]] + alpha
+    ll[g] <- y[g] * log(p[g]) + (1 - y[g]) * log(1 - p[g])
+    ones[g] ~ dbern(exp(wt[g] * ll[g]))   # contributes p(y[g] | .)^wt[g]
+  }
+  for (j in 1:J) {
+    z[j] ~ dnorm(0, 1)
+    theta[j] <- mu[region[j]] + sigma * z[j]
+  }
+  for (r in 1:R) {
+    w[r] ~ dnorm(0, 1)
+    mu[r] <- tau * w[r]
+  }
+  alpha ~ dnorm(0, 1)
+  sigma ~ dnorm(0, 1) T(0,)
+  tau   ~ dnorm(0, 1) T(0,)
+}"
+
+decay_weights <- function(played_at, ref_time, h) {
+  if (is.infinite(h)) return(rep(1, length(played_at)))
+  0.5^(as.numeric(difftime(ref_time, played_at, units = "days")) / h)
+}
+
+fit_model3 <- function(d, ref_time, h, seed, settings = mcmc) {
+  wt <- decay_weights(d$played_at, ref_time, h)
+  dat <- c(jags_data(d), list(wt = wt, ones = rep(1, nrow(d))))
+  run_jags(model3, dat, c("theta", "mu", "sigma", "tau", "alpha"), seed = seed,
+           settings = settings)
+}
+```
+
+## Choosing the half-life on MSI, not on Worlds
+
+If we tried several half-lives and kept whichever scored best *on Worlds*, the Worlds score would no longer be an honest test. So we choose $h$ on a validation split that mimics the real task: train on every game before MSI, predict the MSI games, with the weights' reference date set to the start of MSI. Like Worlds, MSI is an international event played right after a domestic split. Because nearby half-lives often score almost identically, we use a simple rule: among the half-lives whose MSI log loss is within 0.001 of the best, take the *longest*, since it keeps the most data. Only then do we score Worlds, once.
+
+```{r tuning, eval = isTRUE(params$run_tuning)}
+msi_start <- min(train$played_at[train$league == "MSI"])
+val_train <- train |> filter(played_at < msi_start)
+val_test  <- train |> filter(league == "MSI")
+
+half_lives <- c(Inf, 365, 180, 120, 90, 60, 30)
+tune_settings <- if (isTRUE(params$quick)) mcmc else
+  list(n_chains = 2, n_adapt = 1000, n_burn = 3000, n_iter = 6000, thin = 2)
+n_cores <- if (.Platform$OS.type == "windows") 1 else min(2, detectCores())
+
+tuning <- bind_rows(mclapply(half_lives, function(h) {
+  s <- fit_model3(val_train, msi_start, h, seed = 7, settings = tune_settings)
+  bind_cols(tibble(half_life_days = h,
+                   effective_games = sum(decay_weights(val_train$played_at, msi_start, h))),
+            score(predict_blue(s, val_test), val_test$blue_win))
+}, mc.cores = n_cores))
+
+kable(tuning, digits = 4,
+      caption = sprintf("MSI validation: %d training games, %d MSI games", nrow(val_train), nrow(val_test)))
+```
+
+```{r choose-h, cache = FALSE}
+tolerance <- 0.001
+h_star <- if (isTRUE(params$run_tuning)) {
+  near_best <- tuning |> filter(log_loss <= min(log_loss) + tolerance)
+  max(near_best$half_life_days)   # longest near-best half-life (Inf = no weighting)
+} else params$half_life
+h_star
+```
+
+When we ran this search, log loss was essentially flat for half-lives between 60 and 120 days (within about 0.0003 of each other), and clearly worse with no weighting or with a 30-day half-life (which throws away too much data). The rule above then selects 120 days. If the tuning table on your knit looks different, check which half-life was chosen before reading the results. (If no weighting, `Inf`, comes out within the tolerance of the best, the rule returns `Inf`, meaning no down-weighting at all.)
+
+## Final fit on the full pre-Worlds season
+
+```{r model3-fit}
+fit3 <- fit_model3(train, worlds_start, h_star, seed = 3)
+```
+
+```{r model3-diag}
+d3 <- diagnostics(fit3)
+kable(d3$overall, digits = 4)
+wt_final <- decay_weights(train$played_at, worlds_start, h_star)
+p3 <- predict_blue(fit3, test)
+```
+
+With a `r h_star`-day half-life, the `r nrow(train)` training games carry the weight of about `r round(sum(wt_final))` full games.
+
+# Results on the Worlds test set
+
+```{r compare}
+y <- test$blue_win
+results <- bind_rows(
+  `1. Team strength only`                       = score(p1, y),
+  `2. + side + first pick`                      = score(p2, y),
+  `3. Side only, down-weighted (final)`         = score(p3, y),
+  `Baseline: p = 0.5`                           = score(rep(0.5, length(y)), y),
+  `Baseline: blue always, p = train blue rate`  = score(rep(mean(train$blue_win), length(y)), y),
+  .id = "model")
+kable(results, digits = 4)
+```
+
+The final model gets `r sum((p3 >= 0.5) == (y == 1))` of `r length(y)` games right. Split by game type:
+
+```{r compare-by-type}
+bind_rows(
+  `Cross-league` = score(p3[test$cross_league], y[test$cross_league]),
+  `Same-league`  = score(p3[!test$cross_league], y[!test$cross_league]),
+  .id = "games") |>
+  mutate(n = c(sum(test$cross_league), sum(!test$cross_league)), .after = games) |>
+  kable(digits = 4)
+```
+
+A caution on reading these differences: the gaps between models are a few thousandths in log loss, measured on 98 games. That is small enough that some of it could be noise. A paired comparison (per-game score differences between two models, with a standard error) is the right way to test whether a gap is real.
+
+# Posterior summaries for the final model
+
+## Game-level effect and hyperparameters
+
+```{r post-hyper}
+M3 <- as.matrix(fit3)
+post_summary(M3[, c("alpha", "sigma", "tau")], c("alpha (blue side)", "sigma", "tau")) |>
+  kable(digits = 3)
+```
+
+Between two equal teams, blue wins with posterior mean probability `r round(mean(plogis(M3[, "alpha"])), 3)`.
+
+## League strengths
+
+```{r post-regions}
+post_summary(M3[, paste0("mu[", seq_along(regions), "]")], regions) |>
+  rename(league = name) |>
+  arrange(desc(mean)) |>
+  kable(digits = 3)
+```
+
+## Team strengths (Worlds teams)
+
+```{r post-teams}
+th3 <- M3[, paste0("theta[", seq_len(nrow(teams)), "]")]
+team_post <- post_summary(th3, teams$team) |>
+  rename(team = name) |>
+  mutate(league = teams$home, .after = team) |>
+  arrange(desc(mean))
+worlds_teams <- unique(c(test$blue_team, test$red_team))
+team_post |> filter(team %in% worlds_teams) |> kable(digits = 3)
+write_csv(team_post, "posterior_teams_final.csv")
+```
+
+All `r nrow(teams)` teams' posteriors are saved to `posterior_teams_final.csv`.
+
+## Convergence
+
+All parameters other than the team strengths (the team strengths are summarized in the overall row above):
+
+```{r post-diag}
+kable(d3$params, digits = 3)
+```
+
+# Prediction table
+
+All `r nrow(test)` Worlds games, in order. `predicted` is the team the final model favored, `actual` is the team that won, and `p_blue` is the model's probability that the blue team wins.
+
+```{r prediction-table}
+predictions <- test |>
+  transmute(played_at, blue_team, red_team,
+            predicted = if_else(p3 >= 0.5, blue_team, red_team),
+            actual    = if_else(blue_win == 1, blue_team, red_team),
+            p_blue    = round(p3, 3)) |>
+  arrange(played_at)
+write_csv(predictions, "worlds_predictions_final.csv")
+kable(predictions)
+```
+
+# Limitations and next steps
+
+- **Down-weighting also discounts the cross-league evidence.** The only games that compare leagues directly are First Stand (March) and MSI (July), and the time weights discount them too. The result is that league strengths are pulled toward 0 in Model 3 compared with Models 1–2. A natural fix is to let team strengths change over time while keeping the full international evidence for the league comparison. For example, team strengths could vary by split as a random walk, $\theta_{j,s} = \theta_{j,s-1} + \varepsilon_{j,s}$.
+- **$\tau$ is weakly identified.** It is a standard deviation estimated from only six leagues, so its hyperprior matters. A sensitivity check (refitting with, say, $N^{+}(0, 0.5)$ and $N^{+}(0, 2)$) belongs in the writeup.
+- **Informative priors from earlier seasons.** Fitting the same model to 2024–2025 data could supply prior means for each league's strength and a sharper prior for $\tau$. These would be widened to allow for year-to-year drift, and compared against the current model on the MSI split.
+- **Win/loss is low-information.** Margins such as gold difference at 15 minutes could be modeled jointly with the result to extract more information per game.
+- **Games within a series aren't independent.** A series-level random effect would account for teams adapting between games of a best-of series.
+
+```{r session-info, cache = FALSE}
+sessionInfo()
+```
