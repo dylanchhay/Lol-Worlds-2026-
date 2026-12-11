@@ -384,8 +384,6 @@ p2 <- predict_blue(fit2, test)
 
 # 5. Results
 
-Here we check how well the three models did on the 98 Worlds games we held out (5a), and then look at what the final model thinks about each league and team (5b).
-
 ## 5a. Accuracy, Brier score and log loss
 
 We evaluate each model's performance by three measures: the Brier score, log loss (binary cross-entropy), and accuracy (with a 0.5 threshold). We compare the models with two trivial baselines: always guessing 0.5 and always guessing the blue side win rate as in the training data.
@@ -402,9 +400,9 @@ results <- bind_rows(
 kable(results, digits = 4)
 ```
 
-All three models beat both baselines on log loss and Brier score. The final model, Model 3, got a log loss of 0.625 and a Brier score of 0.218. Always guessing the training blue win rate gets 0.683 and 0.245, and always guessing 0.5 gets 0.693 and 0.250. Model 3 called 62 of the 98 games right (63.3%), compared with 56 (57.1%) if you just pick blue every time.
+All three models beat both baselines on log loss and Brier score. The final model (Model 3) got a log loss of 0.625 and a Brier score of 0.218. Always guessing the training blue win rate gets 0.683 and 0.245, and always guessing 0.5 gets 0.693 and 0.250. Model 3 called 62 of the 98 games right (63.3%), compared with 56 (57.1%) if you just pick blue every time.
 
-Log loss and Brier score get better with each model. Log loss goes $0.642\rightarrow0.630\rightarrow0.625$. Accuracy doesn't consistently improve. Models 1 and 3 both got 62 right, while Model 2 only got 58. Accuracy only moves when a prediction crosses 0.5, so games near 50% can shift the accuracy by several percentage points. This is why we lean on log loss and Brier score.
+Log loss and Brier score get better with each model. Log loss goes $0.642\rightarrow0.630\rightarrow0.625$, but accuracy doesn't consistently improve. Models 1 and 3 both got 62 right, while Model 2 only got 58. Accuracy only moves when a prediction crosses 0.5, so games near 50% can shift the accuracy by several percentage points.
 
 The final model also did better on cross-league games than on same-league ones:
 
@@ -424,7 +422,7 @@ correct <- (p3 >= 0.5) == (y == 1)
 binom.test(sum(correct[!test$cross_league]), sum(!test$cross_league), p = mean(correct[test$cross_league]))
 ```
 
-The gaps between the models are pretty small, so we wanted to know if they're real or just luck. Since every model predicted the same 98 games, we can compare them one game at a time: take the difference in log loss for each game, then average. That way, a game that was hard for everyone doesn't skew things. To get a 95% interval, we resampled whole series instead of single games, because games in the same series aren't really independent (there were 46 series at Worlds). A negative number means the first model did better.
+The gaps between the models are pretty small, so we wanted to know if they're real or just luck. Since every model predicted the same 98 games, we can compare them one game at a time: take the difference in log loss for each game, then average. That way, a game that was hard for everyone doesn't skew things. To get a 95% interval, we resampled whole series instead of single games, because games in the same series aren't really independent. A negative number means the first model did better.
 
 ```{r paired-comparison}
 # Group Worlds games into series: same two teams, next game within 4 hours
@@ -463,7 +461,7 @@ kable(paired_results, digits = 4,
       caption = sprintf("Paired log loss differences on %d games in %d series", length(y), n_distinct(series)))
 ```
 
-All the averages point the same way: every change we made to the model lowered the log loss a bit. But none of the 95% intervals leaves out zero. Model 3's log loss is lower than Model 1's by 0.018 (−0.069 to 0.030) and lower than Model 2's by 0.006 (−0.043 to 0.030). Even against the blue-rate baseline it's −0.059 (−0.126 to 0.007), which just misses. Also, Model 3 only had the lower log loss in 43% of games against Model 1, so its edge comes from a smaller set of games where it did a lot better. So the Worlds games alone can't tell us one model is really better than another. We picked Model 3 because of the MSI validation (Section 3c) and because we dropped parameters that didn't help (Section 4b), and the Worlds results line up with that choice.
+All the averages point the same way: every change we made to the model lowered the log loss a bit. But none of the 95% intervals leaves out zero. Model 3's log loss is lower than Model 1's by 0.018 and lower than Model 2's by 0.006. Even against the blue-rate baseline it's −0.059, which just misses. Also, Model 3 only had the lower log loss in 43% of games against Model 1, so its edge comes from a smaller set of games where it did a lot better. So the Worlds games alone can't tell us one model is really better than another. We picked Model 3 because of the MSI validation and because we dropped parameters that didn't help (Section 4b), and the Worlds results line up with that choice.
 
 Here are all 98 Worlds games with the final model's predictions.
 
@@ -480,7 +478,7 @@ kable(predictions)
 
 ## 5b. Regional and team strengths with uncertainty
 
-This part looks at the posterior of the final model (Model 3). Strengths are on the log-odds scale: if two teams differ by 1, the stronger one wins about 73% of the time, not counting the blue-side effect. Only the differences between strengths matter for predictions, so it's the comparisons between leagues or teams that really mean something, not any single number.
+This part looks at the posterior of the final model. Strengths are on the log-odds scale: if two teams differ by 1, the stronger one wins about 73% of the time, not counting the blue-side effect. Only the differences between strengths matter for predictions, so it's the comparisons between leagues or teams that really mean something, not any single number.
 
 ```{r post-hyper}
 M3 <- as.matrix(fit3)
@@ -488,7 +486,7 @@ post_summary(M3[, c("alpha", "sigma", "tau")], c("alpha (blue side)", "sigma", "
   kable(digits = 3)
 ```
 
-Blue side clearly helps. The posterior mean of $\alpha$ is 0.239 (95% credible interval 0.117 to 0.364), which means blue wins about 56% of the time when two equal teams play. How spread out teams are within a league is pinned down pretty well: $\sigma = 0.583$ (0.412 to 0.788). How spread out the leagues are isn't: $\tau = 0.758$, but the interval goes all the way from 0.069 to 1.750, since there are only six leagues to learn it from. Section 4a looks at how much its prior matters.
+Blue side clearly helps. The posterior mean of $\alpha$ is 0.239, which means blue wins about 56% of the time when two equal teams play. How spread out teams are within a league is pinned down pretty well: $\sigma = 0.583$ (0.412 to 0.788). How spread out the leagues are isn't: $\tau = 0.758$, but the interval goes all the way from 0.069 to 1.750, since there are only six leagues to learn it from. Section 4a looks at how much its prior matters.
 
 ```{r post-regions}
 post_summary(M3[, paste0("mu[", seq_along(regions), "]")], regions) |>
@@ -497,7 +495,7 @@ post_summary(M3[, paste0("mu[", seq_along(regions), "]")], regions) |>
   kable(digits = 3)
 ```
 
-LCK comes out on top (posterior mean 0.729), then LPL (0.413). LCS (0.076) and LEC (−0.052) sit in the middle, and CBLOL (−0.486) and LCP (−0.634) are at the bottom. Every league's 95% interval includes 0, but that makes the league comparisons look shakier than they are. You could add the same number to every league and team strength and the predictions wouldn't change at all, so each $\mu_r$'s interval also carries uncertainty about that shared level, which only the prior holds in place. To get rid of it, the next table centers the six league strengths within each posterior draw. It also shows how likely each league is to be the strongest, and how likely each one is to be stronger than the next one down.
+LCK comes out on top, then LPL. LCS and LEC sit in the middle, and CBLOL and LCP are at the bottom. Every league's 95% interval includes 0, but that makes the league comparisons look shakier than they are. You could add the same number to every league and team strength and the predictions wouldn't change at all, so each $\mu_r$'s interval also carries uncertainty about that shared level, which only the prior holds in place. To get rid of it, the next table centers the six league strengths within each posterior draw. It also shows how likely each league is to be the strongest, and how likely each one is to be stronger than the next one down.
 
 ```{r post-regions-relative}
 # Only differences between leagues are identified, so compare them within each draw
@@ -520,7 +518,7 @@ tibble(comparison = paste(ord[-length(ord)], ">", ord[-1]),
   kable(digits = 3)
 ```
 
-Centering tightens the intervals (LCK's goes from −0.159 to 2.087 down to −0.042 to 1.715), but the order stays the same and every interval still includes 0. LCK is most likely the strongest league (probability 0.62), with LPL next (0.21), so there's a 0.83 chance one of those two is on top. Past that, things get fuzzy: no neighboring pair is above 0.73, and LCS vs LEC (0.59) and CBLOL vs LCP (0.58) are close to coin flips. Basically, the data back up "LCK and LPL are the top two," but not much finer than that.
+Centering tightens the intervals (LCK's goes from −0.159 to 2.087 down to −0.042 to 1.715), but the order stays the same and every interval still includes 0. LCK is most likely the strongest league, with LPL next. Past that, things get fuzzy: no neighboring pair is above 0.73, and LCS vs LEC and CBLOL vs LCP are close to coin flips. Basically, the data back up "LCK and LPL are the top two," but not much finer than that.
 
 ```{r post-teams}
 th3 <- M3[, paste0("theta[", seq_len(nrow(teams)), "]")]
@@ -544,9 +542,9 @@ tibble(team = worlds_teams, league = teams$home[wt_idx],
   kable(digits = 3)
 ```
 
-Among Worlds teams, Gen.G has the highest mean strength (1.675, 95% interval 0.589 to 3.074), followed by Hanwha Life Esports (1.361), Bilibili Gaming (1.338) and T1 (1.259). Gen.G is the strongest team at Worlds in 54% of the posterior draws, Bilibili Gaming in 18% and Hanwha Life in 8%. So the model leans toward Gen.G, but it's far from sure. The intervals overlap a lot, too: the posterior SDs run from 0.55 to 0.78, bigger than the gaps between teams next to each other in the table. Plugging in the means, Gen.G would beat Bilibili Gaming about 58% of the time before the side effect.
+Among Worlds teams, Gen.G (GEN) has the highest mean strength, followed by Hanwha Life Esports (HLE), Bilibili Gaming (BLG) and T1. Gen.G is the strongest team at Worlds in 54% of the posterior draws, Bilibili Gaming in 18% and Hanwha Life in 8%. So the model leans toward Gen.G, but it's far from sure. The intervals overlap a lot, too: the posterior SDs run from 0.55 to 0.78, bigger than the gaps between teams next to each other in the table. Plugging in the means, Gen.G would beat Bilibili Gaming about 58% of the time before the side effect.
 
-Two things here come from the hierarchy. First, teams get pulled toward their league's strength. That's part of why LCS's LYON (0.921) and Team Liquid (0.844) end up above LEC's G2 Esports (0.767): the model puts LCS a bit above LEC, but on thin evidence, including just six LCS–LEC games. Second, CBLOL and LCP teams have the widest intervals (posterior SDs of 0.67 to 0.78), because their leagues played the fewest games against other leagues.
+Two things here come from the hierarchy. First, teams get pulled toward their league's strength. That's part of why LCS's LYON and Team Liquid end up above LEC's G2 Esports: the model puts LCS a bit above LEC, but on thin evidence, including just six LCS–LEC games. Second, CBLOL and LCP teams have the widest intervals, because their leagues played the fewest games against other leagues.
 
 # 6. Conclusion/Discussions
 
@@ -560,7 +558,7 @@ Two things here come from the hierarchy. First, teams get pulled toward their le
 
 ## 6b. Limitations and what the analysis supports
 
-**What the analysis supports.** On average, the model's probabilities beat the simple baselines. Its log loss (0.625) and Brier score (0.218) on the 98 Worlds games are both lower than always guessing the training blue win rate (0.683 and 0.245). That's more of a hint than proof, though, since the paired difference is −0.059 with an interval (−0.126 to 0.007) that just includes zero (Section 5a). The blue-side advantage, on the other hand, looks real: in both models that include it, the whole 95% interval for $\alpha$ is above zero, and blue wins about 54–56% of games between equal teams. We didn't find any effect of first pick. In Model 2, which has both side and first pick, $\beta = 0.014$ with a 95% interval of −0.075 to 0.103 (Section 4b). And for the leagues, we can say LCK is most likely the strongest (probability 0.62), and that it's LCK or LPL with probability 0.83.
+**What the analysis supports.** On average, the model's probabilities beat the simple baselines. Its log loss and Brier score on the 98 Worlds games are both lower than always guessing the training blue win rate. That's more of a hint than proof, though, since the paired difference is −0.059 with an interval (−0.126 to 0.007) that just includes zero. The blue-side advantage, on the other hand, looks real: in both models that include it, the whole 95% interval for $\alpha$ is above zero, and blue wins about 54–56% of games between equal teams. We didn't find any effect of first pick. In Model 2, which has both side and first pick, $\beta = 0.014$ with a 95% interval of −0.075 to 0.103. And for the leagues, we can say LCK is most likely the strongest (probability 0.62), and that it's LCK or LPL with probability 0.83.
 
 **What it doesn't support.** We can't give precise rankings. Neighboring teams overlap a lot, and so do the middle leagues, LCS and LEC. We also can't really rank the three models: every paired comparison on Worlds leans toward the later model, but none of the 95% intervals leaves out zero (Section 5a). And none of this is causal. Who plays blue and who picks first is partly decided by seeding and by the teams themselves, so our estimates are associations after adjusting for team strength.
 
